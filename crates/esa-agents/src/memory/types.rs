@@ -598,6 +598,294 @@ pub fn is_strict_provider_timeout_event(
     }
 }
 
+/// Deterministic snapshot item for authoritative payment records.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PaymentEntitySnapshotItem {
+    pub payment_id: String,
+    pub state: String,
+    pub amount_minor: u64,
+    pub currency: String,
+    pub refunded_amount_minor: u64,
+    pub updated_at_timestamp: i64,
+}
+
+/// Deterministic snapshot item for authoritative payment attempts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttemptSnapshotItem {
+    pub transaction_id: String,
+    pub merchant_id: String,
+    pub provider: String,
+    pub provider_order_id: Option<String>,
+    pub payment_reference: Option<String>,
+    pub state: String,
+    pub amount_minor: u64,
+    pub currency: String,
+    pub updated_at_timestamp: i64,
+}
+
+/// Deterministic snapshot item for authoritative webhook inbox records.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxEventSnapshotItem {
+    pub provider: String,
+    pub provider_event_id: String,
+    pub event_type: String,
+    pub payment_id: Option<String>,
+    pub refund_id: Option<String>,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub received_at_timestamp: i64,
+}
+
+/// Deterministic snapshot item for authoritative webhook delivery audits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeliveryAuditSnapshotItem {
+    pub delivery_id: String,
+    pub merchant_id: Option<String>,
+    pub provider: String,
+    pub provider_event_id: String,
+    pub payment_id: Option<String>,
+    pub original_delivery_id: Option<String>,
+    pub attempt_number: u32,
+    pub signature_verified: bool,
+    pub processing_result: String,
+    pub deduplication_result: String,
+    pub is_duplicate: bool,
+    pub final_disposition: String,
+}
+
+/// Deterministic snapshot item for authoritative payment refunds.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefundSnapshotItem {
+    pub provider: String,
+    pub refund_id: String,
+    pub payment_id: String,
+    pub amount_minor: u64,
+    pub currency: String,
+    pub status: String,
+    pub applied_to_balance: bool,
+}
+
+/// Complete, deterministic snapshot of all authoritative payment evidence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthoritativeEvidenceSnapshot {
+    pub payment_reference: String,
+    pub merchant_id: String,
+    pub provider: String,
+    pub payment_entity: Option<PaymentEntitySnapshotItem>,
+    pub attempts: Vec<AttemptSnapshotItem>,
+    pub inbox_events: Vec<InboxEventSnapshotItem>,
+    pub delivery_audits: Vec<DeliveryAuditSnapshotItem>,
+    pub refunds: Vec<RefundSnapshotItem>,
+}
+
+impl AuthoritativeEvidenceSnapshot {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_records(
+        payment_reference: &str,
+        merchant_id: &str,
+        provider: &str,
+        attempts: &[PaymentAttemptRecord],
+        payment_entity: Option<&PaymentEntity>,
+        inbox_events: &[WebhookInboxRecord],
+        delivery_audits: &[WebhookDeliveryAuditRecord],
+        refunds: &[RefundRecord],
+    ) -> Self {
+        let payment_entity = payment_entity.map(|pe| PaymentEntitySnapshotItem {
+            payment_id: pe.payment_id.clone(),
+            state: CanonicalPaymentState::from_payment_state(pe.state)
+                .as_str()
+                .to_string(),
+            amount_minor: pe.amount_minor,
+            currency: pe.currency.clone(),
+            refunded_amount_minor: pe.refunded_amount_minor,
+            updated_at_timestamp: pe.updated_at.timestamp(),
+        });
+
+        let mut attempts: Vec<_> = attempts
+            .iter()
+            .map(|a| AttemptSnapshotItem {
+                transaction_id: a.transaction_id.clone(),
+                merchant_id: a.merchant_id.clone(),
+                provider: a.provider.clone(),
+                provider_order_id: a.provider_order_id.clone(),
+                payment_reference: a.payment_reference.clone(),
+                state: a.state.trim().to_lowercase(),
+                amount_minor: a.amount_minor,
+                currency: a.currency.clone(),
+                updated_at_timestamp: a.updated_at.timestamp(),
+            })
+            .collect();
+        attempts.sort_by(|a, b| a.transaction_id.cmp(&b.transaction_id));
+
+        let mut inbox_events: Vec<_> = inbox_events
+            .iter()
+            .map(|ev| InboxEventSnapshotItem {
+                provider: ev.provider.clone(),
+                provider_event_id: ev.provider_event_id.clone(),
+                event_type: ev.event_type.clone(),
+                payment_id: ev.payment_id.clone(),
+                refund_id: ev.refund_id.clone(),
+                status: ev.status.as_str().to_lowercase(),
+                error_code: extract_inbox_error_code(&ev.payload),
+                received_at_timestamp: ev.received_at.timestamp(),
+            })
+            .collect();
+        inbox_events.sort_by(|a, b| {
+            a.provider
+                .cmp(&b.provider)
+                .then_with(|| a.provider_event_id.cmp(&b.provider_event_id))
+        });
+
+        let mut delivery_audits: Vec<_> = delivery_audits
+            .iter()
+            .map(|dlv| DeliveryAuditSnapshotItem {
+                delivery_id: dlv.delivery_id.clone(),
+                merchant_id: dlv.merchant_id.clone(),
+                provider: dlv.provider.clone(),
+                provider_event_id: dlv.provider_event_id.clone(),
+                payment_id: dlv.payment_id.clone(),
+                original_delivery_id: dlv.original_delivery_id.clone(),
+                attempt_number: dlv.attempt_number,
+                signature_verified: dlv.signature_verified,
+                processing_result: dlv.processing_result.clone(),
+                deduplication_result: dlv.deduplication_result.clone(),
+                is_duplicate: dlv.is_duplicate,
+                final_disposition: dlv.final_disposition.clone(),
+            })
+            .collect();
+        delivery_audits.sort_by(|a, b| a.delivery_id.cmp(&b.delivery_id));
+
+        let mut refunds: Vec<_> = refunds
+            .iter()
+            .map(|r| RefundSnapshotItem {
+                provider: r.provider.clone(),
+                refund_id: r.refund_id.clone(),
+                payment_id: r.payment_id.clone(),
+                amount_minor: r.amount_minor,
+                currency: r.currency.clone(),
+                status: r.status.clone(),
+                applied_to_balance: r.applied_to_balance,
+            })
+            .collect();
+        refunds.sort_by(|a, b| {
+            a.provider
+                .cmp(&b.provider)
+                .then_with(|| a.refund_id.cmp(&b.refund_id))
+        });
+
+        Self {
+            payment_reference: payment_reference.to_string(),
+            merchant_id: merchant_id.to_string(),
+            provider: provider.to_string(),
+            payment_entity,
+            attempts,
+            inbox_events,
+            delivery_audits,
+            refunds,
+        }
+    }
+
+    /// Computes a deterministic SHA-256 cryptographic fingerprint of the authoritative evidence snapshot.
+    pub fn compute_sha256(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        fn hash_str(h: &mut Sha256, s: &str) {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        fn hash_opt_str(h: &mut Sha256, s: &Option<String>) {
+            match s {
+                Some(v) => {
+                    h.update([1u8]);
+                    hash_str(h, v);
+                }
+                None => h.update([0u8]),
+            }
+        }
+
+        let mut hasher = Sha256::new();
+        hash_str(&mut hasher, &self.payment_reference);
+        hash_str(&mut hasher, &self.merchant_id);
+        hash_str(&mut hasher, &self.provider);
+
+        if let Some(ref pe) = self.payment_entity {
+            hasher.update([1u8]);
+            hash_str(&mut hasher, &pe.payment_id);
+            hash_str(&mut hasher, &pe.state);
+            hasher.update(pe.amount_minor.to_le_bytes());
+            hash_str(&mut hasher, &pe.currency);
+            hasher.update(pe.refunded_amount_minor.to_le_bytes());
+            hasher.update(pe.updated_at_timestamp.to_le_bytes());
+        } else {
+            hasher.update([0u8]);
+        }
+
+        hasher.update((self.attempts.len() as u64).to_le_bytes());
+        for att in &self.attempts {
+            hash_str(&mut hasher, &att.transaction_id);
+            hash_str(&mut hasher, &att.merchant_id);
+            hash_str(&mut hasher, &att.provider);
+            hash_opt_str(&mut hasher, &att.provider_order_id);
+            hash_opt_str(&mut hasher, &att.payment_reference);
+            hash_str(&mut hasher, &att.state);
+            hasher.update(att.amount_minor.to_le_bytes());
+            hash_str(&mut hasher, &att.currency);
+            hasher.update(att.updated_at_timestamp.to_le_bytes());
+        }
+
+        hasher.update((self.inbox_events.len() as u64).to_le_bytes());
+        for ev in &self.inbox_events {
+            hash_str(&mut hasher, &ev.provider);
+            hash_str(&mut hasher, &ev.provider_event_id);
+            hash_str(&mut hasher, &ev.event_type);
+            hash_opt_str(&mut hasher, &ev.payment_id);
+            hash_opt_str(&mut hasher, &ev.refund_id);
+            hash_str(&mut hasher, &ev.status);
+            hash_opt_str(&mut hasher, &ev.error_code);
+            hasher.update(ev.received_at_timestamp.to_le_bytes());
+        }
+
+        hasher.update((self.delivery_audits.len() as u64).to_le_bytes());
+        for dlv in &self.delivery_audits {
+            hash_str(&mut hasher, &dlv.delivery_id);
+            hash_opt_str(&mut hasher, &dlv.merchant_id);
+            hash_str(&mut hasher, &dlv.provider);
+            hash_str(&mut hasher, &dlv.provider_event_id);
+            hash_opt_str(&mut hasher, &dlv.payment_id);
+            hash_opt_str(&mut hasher, &dlv.original_delivery_id);
+            hasher.update(dlv.attempt_number.to_le_bytes());
+            hasher.update([u8::from(dlv.signature_verified)]);
+            hash_str(&mut hasher, &dlv.processing_result);
+            hash_str(&mut hasher, &dlv.deduplication_result);
+            hasher.update([u8::from(dlv.is_duplicate)]);
+            hash_str(&mut hasher, &dlv.final_disposition);
+        }
+
+        hasher.update((self.refunds.len() as u64).to_le_bytes());
+        for refn in &self.refunds {
+            hash_str(&mut hasher, &refn.provider);
+            hash_str(&mut hasher, &refn.refund_id);
+            hash_str(&mut hasher, &refn.payment_id);
+            hasher.update(refn.amount_minor.to_le_bytes());
+            hash_str(&mut hasher, &refn.currency);
+            hash_str(&mut hasher, &refn.status);
+            hasher.update([u8::from(refn.applied_to_balance)]);
+        }
+
+        format!("{:x}", hasher.finalize())
+    }
+}
+
+pub fn extract_inbox_error_code(payload: &serde_json::Value) -> Option<String> {
+    payload
+        .pointer("/error/code")
+        .or_else(|| payload.pointer("/payload/payment/entity/error_code"))
+        .or_else(|| payload.pointer("/data/payment/error_code"))
+        .or_else(|| payload.pointer("/error_code"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+}
+
 /// Sealed authoritative outcome proof derived strictly inside `memory` from ESAPay's
 /// durable `WebhookStore` payment, webhook, and refund records.
 /// External callers cannot construct this proof using arbitrary payment records.
@@ -613,6 +901,7 @@ pub struct AuthoritativeOutcomeProof {
     evidence_provenance: Vec<String>,
     verification_method: String,
     evidence_fingerprint: String,
+    evidence_snapshot: AuthoritativeEvidenceSnapshot,
 }
 
 impl AuthoritativeOutcomeProof {
@@ -646,6 +935,33 @@ impl AuthoritativeOutcomeProof {
         delivery_audits: &[WebhookDeliveryAuditRecord],
         refunds: &[RefundRecord],
     ) -> Result<Self, InferenceError> {
+        Self::from_authoritative_records_with_attempts_and_deliveries(
+            scope,
+            eval,
+            std::slice::from_ref(attempt),
+            payment_entity,
+            inbox_events,
+            delivery_audits,
+            refunds,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_authoritative_records_with_attempts_and_deliveries(
+        scope: &ExecutionScope,
+        eval: &OutcomeEvaluationRecord,
+        attempts: &[PaymentAttemptRecord],
+        payment_entity: Option<&PaymentEntity>,
+        inbox_events: &[WebhookInboxRecord],
+        delivery_audits: &[WebhookDeliveryAuditRecord],
+        refunds: &[RefundRecord],
+    ) -> Result<Self, InferenceError> {
+        let attempt = attempts.first().ok_or_else(|| {
+            InferenceError::new(
+                InferenceErrorCategory::NotFound,
+                "No authoritative payment attempt provided for evaluation",
+            )
+        })?;
         let caller_mid = scope.normalized_merchant_id()?.ok_or_else(|| {
             InferenceError::new(
                 InferenceErrorCategory::Forbidden,
@@ -1025,27 +1341,17 @@ impl AuthoritativeOutcomeProof {
             provenance_sources.join("+")
         );
 
-        let pe_sig = payment_entity
-            .map(|pe| {
-                format!(
-                    "{}:{}:{}:{}",
-                    pe.state as u8,
-                    pe.amount_minor,
-                    pe.refunded_amount_minor,
-                    pe.updated_at.timestamp()
-                )
-            })
-            .unwrap_or_else(|| "none".to_string());
-        let evidence_fingerprint = format!(
-            "pref:{}:att_st:{}:att_up:{}:pe:{}:p_ref_min:{}:inbox_n:{}:dlv_n:{}",
-            eval.payment_reference,
-            attempt.state,
-            attempt.updated_at.timestamp(),
-            pe_sig,
-            pending_reservations_minor,
-            inbox_events.len(),
-            delivery_audits.len()
+        let snapshot = AuthoritativeEvidenceSnapshot::from_records(
+            &eval.payment_reference,
+            caller_mid,
+            &attempt.provider,
+            attempts,
+            payment_entity,
+            inbox_events,
+            delivery_audits,
+            refunds,
         );
+        let evidence_fingerprint = snapshot.compute_sha256();
         provenance_sources.push(format!("evidence_snapshot:{}", evidence_fingerprint));
 
         Ok(Self {
@@ -1059,6 +1365,7 @@ impl AuthoritativeOutcomeProof {
             evidence_provenance: provenance_sources,
             verification_method: "deterministic_webhook_store_v1".to_string(),
             evidence_fingerprint,
+            evidence_snapshot: snapshot,
         })
     }
 
@@ -1072,6 +1379,10 @@ impl AuthoritativeOutcomeProof {
 
     pub fn payment_reference(&self) -> &str {
         &self.payment_reference
+    }
+
+    pub fn provider(&self) -> &str {
+        &self.evidence_snapshot.provider
     }
 
     pub fn authoritative_state(&self) -> CanonicalPaymentState {
@@ -1100,6 +1411,10 @@ impl AuthoritativeOutcomeProof {
 
     pub fn evidence_fingerprint(&self) -> &str {
         &self.evidence_fingerprint
+    }
+
+    pub fn evidence_snapshot(&self) -> &AuthoritativeEvidenceSnapshot {
+        &self.evidence_snapshot
     }
 }
 

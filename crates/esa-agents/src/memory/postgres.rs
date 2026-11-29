@@ -1,7 +1,9 @@
 use crate::memory::store::PaymentMemoryStore;
 use crate::memory::types::{
-    AuthoritativeOutcomeProof, MemoryProvenance, MemoryQuery, MemoryRecord, MemoryScope,
-    MemoryType, OutcomeAccuracy, OutcomeEvaluationRecord, ResolutionAuditEvent, ResolutionStatus,
+    extract_inbox_error_code, AttemptSnapshotItem, AuthoritativeEvidenceSnapshot,
+    AuthoritativeOutcomeProof, DeliveryAuditSnapshotItem, InboxEventSnapshotItem, MemoryProvenance,
+    MemoryQuery, MemoryRecord, MemoryScope, MemoryType, OutcomeAccuracy, OutcomeEvaluationRecord,
+    PaymentEntitySnapshotItem, RefundSnapshotItem, ResolutionAuditEvent, ResolutionStatus,
     TrustedResolutionRecord, VerificationStatus,
 };
 use crate::payment_context::CanonicalPaymentState;
@@ -609,7 +611,21 @@ impl PaymentMemoryStore for PostgresPaymentMemoryStore {
             }
         }
 
-        // Idempotent replay handling
+        // Acquire canonical payment-scoped advisory transaction lock on payment evidence boundary
+        // shared with all writers in PostgresWebhookStore.
+        esa_state::acquire_payment_evidence_lock(&mut tx, proof.payment_reference())
+            .await
+            .map_err(|e| {
+                InferenceError::new(
+                    InferenceErrorCategory::UpstreamError,
+                    format!(
+                        "Failed to acquire transaction advisory lock for evidence: {}",
+                        e
+                    ),
+                )
+            })?;
+
+        // Idempotent replay handling: if already verified, check outcome match without re-promoting
         if eval.verified_at.is_some() {
             if eval.verified_outcome_state == Some(verified_outcome_state)
                 && eval.accuracy == accuracy
@@ -649,6 +665,286 @@ impl PaymentMemoryStore for PostgresPaymentMemoryStore {
             return Err(InferenceError::new(
                 InferenceErrorCategory::InvalidResponse,
                 "Evaluation was already verified with a different outcome",
+            ));
+        }
+
+        // Complete snapshot verification across all authoritative evidence tables (fail closed):
+        // 1. Payment entity record
+        let p_row = sqlx::query(
+            r#"
+            SELECT payment_id, state, amount_minor, currency, refunded_amount_minor, updated_at
+            FROM payment_records
+            WHERE payment_id = $1
+            FOR SHARE;
+            "#,
+        )
+        .bind(proof.payment_reference())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            InferenceError::new(
+                InferenceErrorCategory::UpstreamError,
+                format!(
+                    "Failed to query payment_records for snapshot verification: {}",
+                    e
+                ),
+            )
+        })?;
+
+        let db_payment_entity = p_row.map(|r| {
+            let pid: String = r.get("payment_id");
+            let st_raw: String = r.get("state");
+            let st = CanonicalPaymentState::from_attempt_state(&st_raw)
+                .as_str()
+                .to_string();
+            let amt: i64 = r.get("amount_minor");
+            let curr: String = r.get("currency");
+            let ref_amt: i64 = r.get("refunded_amount_minor");
+            let up: DateTime<Utc> = r.get("updated_at");
+            PaymentEntitySnapshotItem {
+                payment_id: pid,
+                state: st,
+                amount_minor: amt as u64,
+                currency: curr,
+                refunded_amount_minor: ref_amt as u64,
+                updated_at_timestamp: up.timestamp(),
+            }
+        });
+
+        // 2. Payment attempts
+        let attempt_rows = sqlx::query(
+            r#"
+            SELECT transaction_id, merchant_id, provider, provider_order_id, payment_reference,
+                   state, amount_minor, currency, updated_at
+            FROM payment_attempts
+            WHERE (payment_reference = $1 OR transaction_id = $1) AND merchant_id = $2
+            ORDER BY transaction_id ASC;
+            "#,
+        )
+        .bind(proof.payment_reference())
+        .bind(caller_mid)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| {
+            InferenceError::new(
+                InferenceErrorCategory::UpstreamError,
+                format!(
+                    "Failed to query payment_attempts for snapshot verification: {}",
+                    e
+                ),
+            )
+        })?;
+
+        let mut db_attempts = Vec::with_capacity(attempt_rows.len());
+        for r in attempt_rows {
+            let tid: String = r.get("transaction_id");
+            let mid: String = r.get("merchant_id");
+            let prov: String = r.get("provider");
+            let p_order_id: Option<String> = r.get("provider_order_id");
+            let p_ref: Option<String> = r.get("payment_reference");
+            let st_raw: String = r.get("state");
+            let amt: i64 = r.get("amount_minor");
+            let curr: String = r.get("currency");
+            let up: DateTime<Utc> = r.get("updated_at");
+            db_attempts.push(AttemptSnapshotItem {
+                transaction_id: tid,
+                merchant_id: mid,
+                provider: prov,
+                provider_order_id: p_order_id,
+                payment_reference: p_ref,
+                state: st_raw.trim().to_lowercase(),
+                amount_minor: amt as u64,
+                currency: curr,
+                updated_at_timestamp: up.timestamp(),
+            });
+        }
+        db_attempts.sort_by(|a, b| a.transaction_id.cmp(&b.transaction_id));
+
+        // 3. Webhook inbox records
+        let inbox_rows = sqlx::query(
+            r#"
+            SELECT provider, provider_event_id, event_type, payment_id, refund_id, status, payload, received_at
+            FROM webhook_inbox
+            WHERE payment_id = $1
+            ORDER BY provider ASC, provider_event_id ASC;
+            "#,
+        )
+        .bind(proof.payment_reference())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| {
+            InferenceError::new(
+                InferenceErrorCategory::UpstreamError,
+                format!(
+                    "Failed to query webhook_inbox for snapshot verification: {}",
+                    e
+                ),
+            )
+        })?;
+
+        let mut db_inbox_events = Vec::with_capacity(inbox_rows.len());
+        for r in inbox_rows {
+            let prov: String = r.get("provider");
+            let peid: String = r.get("provider_event_id");
+            let etype: String = r.get("event_type");
+            let pid: Option<String> = r.get("payment_id");
+            let rid: Option<String> = r.get("refund_id");
+            let st_raw: String = r.get("status");
+            let payload: serde_json::Value = r.get("payload");
+            let rec: DateTime<Utc> = r.get("received_at");
+            db_inbox_events.push(InboxEventSnapshotItem {
+                provider: prov,
+                provider_event_id: peid,
+                event_type: etype,
+                payment_id: pid,
+                refund_id: rid,
+                status: st_raw.trim().to_lowercase(),
+                error_code: extract_inbox_error_code(&payload),
+                received_at_timestamp: rec.timestamp(),
+            });
+        }
+        db_inbox_events.sort_by(|a, b| {
+            a.provider
+                .cmp(&b.provider)
+                .then_with(|| a.provider_event_id.cmp(&b.provider_event_id))
+        });
+
+        // 4. Webhook delivery audits
+        let delivery_rows = sqlx::query(
+            r#"
+            SELECT delivery_id, merchant_id, provider, provider_event_id, payment_id,
+                   original_delivery_id, attempt_number, signature_verified,
+                   processing_result, deduplication_result, is_duplicate, final_disposition
+            FROM webhook_delivery_audit
+            WHERE payment_id = $1 AND (merchant_id IS NULL OR merchant_id = $2)
+            ORDER BY delivery_id ASC;
+            "#,
+        )
+        .bind(proof.payment_reference())
+        .bind(caller_mid)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| {
+            InferenceError::new(
+                InferenceErrorCategory::UpstreamError,
+                format!(
+                    "Failed to query webhook_delivery_audit for snapshot verification: {}",
+                    e
+                ),
+            )
+        })?;
+
+        let mut db_delivery_audits = Vec::with_capacity(delivery_rows.len());
+        for r in delivery_rows {
+            let did: String = r.get("delivery_id");
+            let mid: Option<String> = r.get("merchant_id");
+            let prov: String = r.get("provider");
+            let peid: String = r.get("provider_event_id");
+            let pid: Option<String> = r.get("payment_id");
+            let orig_did: Option<String> = r.get("original_delivery_id");
+            let att_num: i32 = r.get("attempt_number");
+            let sig_ver: bool = r.get("signature_verified");
+            let proc_res: String = r.get("processing_result");
+            let dedup_res: String = r.get("deduplication_result");
+            let is_dup: bool = r.get("is_duplicate");
+            let fin_disp: String = r.get("final_disposition");
+            db_delivery_audits.push(DeliveryAuditSnapshotItem {
+                delivery_id: did,
+                merchant_id: mid,
+                provider: prov,
+                provider_event_id: peid,
+                payment_id: pid,
+                original_delivery_id: orig_did,
+                attempt_number: att_num as u32,
+                signature_verified: sig_ver,
+                processing_result: proc_res,
+                deduplication_result: dedup_res,
+                is_duplicate: is_dup,
+                final_disposition: fin_disp,
+            });
+        }
+        db_delivery_audits.sort_by(|a, b| a.delivery_id.cmp(&b.delivery_id));
+
+        // 5. Payment refunds
+        let refund_rows = sqlx::query(
+            r#"
+            SELECT provider, refund_id, payment_id, amount_minor, currency, status, applied_to_balance
+            FROM payment_refunds
+            WHERE payment_id = $1
+            ORDER BY provider ASC, refund_id ASC;
+            "#,
+        )
+        .bind(proof.payment_reference())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| {
+            InferenceError::new(
+                InferenceErrorCategory::UpstreamError,
+                format!(
+                    "Failed to query payment_refunds for snapshot verification: {}",
+                    e
+                ),
+            )
+        })?;
+
+        let mut db_refunds = Vec::with_capacity(refund_rows.len());
+        for r in refund_rows {
+            let prov: String = r.get("provider");
+            let rid: String = r.get("refund_id");
+            let pid: String = r.get("payment_id");
+            let amt: i64 = r.get("amount_minor");
+            let curr: String = r.get("currency");
+            let st: String = r.get("status");
+            let app: bool = r.get("applied_to_balance");
+            db_refunds.push(RefundSnapshotItem {
+                provider: prov,
+                refund_id: rid,
+                payment_id: pid,
+                amount_minor: amt as u64,
+                currency: curr,
+                status: st,
+                applied_to_balance: app,
+            });
+        }
+        db_refunds.sort_by(|a, b| {
+            a.provider
+                .cmp(&b.provider)
+                .then_with(|| a.refund_id.cmp(&b.refund_id))
+        });
+
+        // Deterministic cryptographic snapshot verification
+        let db_snapshot = AuthoritativeEvidenceSnapshot {
+            payment_reference: proof.payment_reference().to_string(),
+            merchant_id: caller_mid.to_string(),
+            provider: proof.provider().to_string(),
+            payment_entity: db_payment_entity,
+            attempts: db_attempts,
+            inbox_events: db_inbox_events,
+            delivery_audits: db_delivery_audits,
+            refunds: db_refunds,
+        };
+        let db_fingerprint = db_snapshot.compute_sha256();
+
+        if db_fingerprint != proof.evidence_fingerprint() {
+            if let Some(ref pe) = db_snapshot.payment_entity {
+                let db_canon = CanonicalPaymentState::from_attempt_state(&pe.state);
+                if db_canon != verified_outcome_state {
+                    return Err(InferenceError::new(
+                        InferenceErrorCategory::InvalidResponse,
+                        format!(
+                            "Authoritative payment state diverged to '{}' during verification; failing closed",
+                            pe.state
+                        ),
+                    ));
+                }
+            }
+            return Err(InferenceError::new(
+                InferenceErrorCategory::InvalidResponse,
+                format!(
+                    "Authoritative evidence snapshot diverged from proof fingerprint (db: {}, proof: {}); failing closed",
+                    db_fingerprint,
+                    proof.evidence_fingerprint()
+                ),
             ));
         }
 
@@ -2290,5 +2586,550 @@ mod tests {
         assert!(diverge_err.message.contains("diverged"));
 
         let _ = mem_store.delete_evaluations_for_merchant(&scope_a).await;
+    }
+
+    #[tokio::test]
+    async fn test_postgres_stale_proof_rejected_when_any_evidence_changes() {
+        use esa_core::provider::PaymentAttemptRecord;
+        use esa_state::WebhookStore;
+
+        let db_url = match std::env::var("DATABASE_URL") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => return,
+        };
+
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&db_url)
+            .await
+            .expect("DATABASE_URL was set but connecting to PostgreSQL failed");
+
+        esa_state::PostgresWebhookStore::init_schema(&pool)
+            .await
+            .unwrap();
+        let mem_store = PostgresPaymentMemoryStore::new(pool.clone());
+        mem_store.init_schema().await.unwrap();
+        let wh_store = esa_state::PostgresWebhookStore::new(pool.clone());
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let merchant_id = format!("merch_stale_{}", &suffix[..8]);
+        let scope = ExecutionScope::MerchantScoped {
+            merchant_id: merchant_id.clone(),
+        };
+        let p_ref = format!("pay_stale_{}", &suffix[..8]);
+        let tx_id = format!("tx_stale_{}", &suffix[..8]);
+        let evt_id = format!("evt_stale_{}", &suffix[..8]);
+        let now = Utc::now();
+
+        // 1. Seed baseline authoritative payment attempt
+        wh_store
+            .record_payment_attempt(&PaymentAttemptRecord {
+                transaction_id: tx_id.clone(),
+                merchant_id: merchant_id.clone(),
+                provider: "razorpay".to_string(),
+                provider_order_id: Some("ord_stale".to_string()),
+                payment_reference: Some(p_ref.clone()),
+                amount_minor: 10000,
+                currency: "INR".to_string(),
+                state: "captured".to_string(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        // 2. Deliver webhook event -> creates payment_records and delivery_audit
+        let payload = serde_json::json!({
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": p_ref.clone(),
+                        "amount": 10000,
+                        "currency": "INR",
+                        "status": "captured"
+                    }
+                }
+            }
+        });
+        let params = esa_state::WebhookEventParams {
+            provider: "razorpay",
+            provider_event_id: &evt_id,
+            event_type: esa_core::PaymentEventType::PaymentCaptured,
+            payment_id: &p_ref,
+            amount_minor: 10000,
+            currency: "INR",
+            refund_id: None,
+            refund_amount_minor: None,
+            refund_status: None,
+            payload: &payload,
+        };
+        wh_store.process_webhook_event(&params).await.unwrap();
+
+        // Deliver duplicate webhook to establish duplicate audit evidence
+        wh_store.process_webhook_event(&params).await.unwrap();
+
+        // Record evaluation
+        let eval = mem_store
+            .record_evaluation(
+                OutcomeEvaluationRecord::new_pending(
+                    format!("inv_stale_all_{}", &suffix[..8]),
+                    merchant_id.clone(),
+                    p_ref.clone(),
+                    "razorpay".to_string(),
+                    "DUPLICATE_WEBHOOK_SUPPRESSED".to_string(),
+                    crate::provider::ProviderKind::Ollama,
+                    "deepseek-r1:1.5b".to_string(),
+                    false,
+                    CanonicalPaymentState::Captured,
+                )
+                .with_evidence_refs(vec![format!("webhook:{}", evt_id)]),
+            )
+            .await
+            .unwrap();
+
+        // Generate sealed baseline proof from current authoritative records
+        let attempts = wh_store
+            .list_payment_attempts_for_merchant(Some(&merchant_id), 10)
+            .await
+            .unwrap();
+        let entity = wh_store.get_payment_record(&p_ref).await.unwrap();
+        let inboxes = wh_store
+            .list_inbox_events_for_payment(&p_ref, 10)
+            .await
+            .unwrap();
+        let audits = wh_store
+            .list_webhook_delivery_audits_for_payment(&merchant_id, &p_ref, 10)
+            .await
+            .unwrap();
+        let refunds = wh_store
+            .list_refunds_for_payment("razorpay", &p_ref)
+            .await
+            .unwrap();
+
+        let baseline_proof =
+            AuthoritativeOutcomeProof::from_authoritative_records_with_attempts_and_deliveries(
+                &scope,
+                &eval,
+                &attempts,
+                entity.as_ref(),
+                &inboxes,
+                &audits,
+                &refunds,
+            )
+            .expect("Baseline proof must construct successfully");
+
+        // Test 1: Stale proof rejected when payment_records changes (e.g. amount modified)
+        sqlx::query("UPDATE payment_records SET amount_minor = 15000 WHERE payment_id = $1;")
+            .bind(&p_ref)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err1 = mem_store
+            .verify_and_promote_outcome(&scope, baseline_proof.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err1.category,
+            InferenceErrorCategory::InvalidResponse,
+            "err1 message: {}",
+            err1.message
+        );
+        assert!(err1.message.contains("diverged"));
+        // Revert payment_records change
+        sqlx::query("UPDATE payment_records SET amount_minor = 10000 WHERE payment_id = $1;")
+            .bind(&p_ref)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Test 2: Stale proof rejected when new refund reservation / record is added
+        let ref_id = format!("rf_stale_{}", &suffix[..8]);
+        sqlx::query(
+            r#"
+            INSERT INTO payment_refunds (provider, refund_id, payment_id, amount_minor, currency, status, applied_to_balance)
+            VALUES ('razorpay', $1, $2, 2000, 'INR', 'processed', true);
+            "#,
+        )
+        .bind(&ref_id)
+        .bind(&p_ref)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err2 = mem_store
+            .verify_and_promote_outcome(&scope, baseline_proof.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err2.category, InferenceErrorCategory::InvalidResponse);
+        assert!(err2.message.contains("diverged"));
+        // Remove inserted refund
+        sqlx::query("DELETE FROM payment_refunds WHERE provider = 'razorpay' AND refund_id = $1;")
+            .bind(&ref_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Test 3: Stale proof rejected when new webhook event arrives in webhook_inbox
+        let new_evt_id = format!("evt_extra_{}", &suffix[..8]);
+        sqlx::query(
+            r#"
+            INSERT INTO webhook_inbox (provider, provider_event_id, payment_id, event_type, status, payload)
+            VALUES ('razorpay', $1, $2, 'payment.refunded', 'processed', '{"event":"payment.refunded"}'::jsonb);
+            "#,
+        )
+        .bind(&new_evt_id)
+        .bind(&p_ref)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err3 = mem_store
+            .verify_and_promote_outcome(&scope, baseline_proof.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err3.category, InferenceErrorCategory::InvalidResponse);
+        assert!(err3.message.contains("diverged"));
+        // Remove extra inbox event
+        sqlx::query(
+            "DELETE FROM webhook_inbox WHERE provider = 'razorpay' AND provider_event_id = $1;",
+        )
+        .bind(&new_evt_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Test 4: Stale proof rejected when new delivery audit is recorded
+        let extra_del_id = format!("dlv_extra_{}", &suffix[..8]);
+        sqlx::query(
+            r#"
+            INSERT INTO webhook_delivery_audit (
+                delivery_id, merchant_id, provider, provider_event_id, payment_id,
+                attempt_number, first_received_at, signature_verified, processing_result,
+                deduplication_result, is_duplicate, final_disposition
+            )
+            VALUES ($1, $2, 'razorpay', $3, $4, 3, NOW(), true, 'already_processed', 'duplicate_suppressed', true, 'deduplicated_noop');
+            "#,
+        )
+        .bind(&extra_del_id)
+        .bind(&merchant_id)
+        .bind(&evt_id)
+        .bind(&p_ref)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err4 = mem_store
+            .verify_and_promote_outcome(&scope, baseline_proof.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err4.category, InferenceErrorCategory::InvalidResponse);
+        assert!(err4.message.contains("diverged"));
+        // Remove extra delivery audit
+        sqlx::query("DELETE FROM webhook_delivery_audit WHERE delivery_id = $1;")
+            .bind(&extra_del_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Test 5: Stale proof rejected when new payment attempt is recorded
+        let extra_tx_id = format!("tx_extra_{}", &suffix[..8]);
+        sqlx::query(
+            r#"
+            INSERT INTO payment_attempts (transaction_id, merchant_id, provider, payment_reference, amount_minor, currency, state)
+            VALUES ($1, $2, 'razorpay', $3, 10000, 'INR', 'failed');
+            "#,
+        )
+        .bind(&extra_tx_id)
+        .bind(&merchant_id)
+        .bind(&p_ref)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let err5 = mem_store
+            .verify_and_promote_outcome(&scope, baseline_proof.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err5.category, InferenceErrorCategory::InvalidResponse);
+        assert!(err5.message.contains("diverged"));
+        // Remove extra attempt
+        sqlx::query("DELETE FROM payment_attempts WHERE transaction_id = $1;")
+            .bind(&extra_tx_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 6. When evidence is restored to exact baseline snapshot, verification succeeds
+        let (verified_eval, promoted_mem) = mem_store
+            .verify_and_promote_outcome(&scope, baseline_proof)
+            .await
+            .expect("Verification must succeed when database matches baseline snapshot");
+        assert_eq!(verified_eval.accuracy, OutcomeAccuracy::Correct);
+        assert!(promoted_mem.is_some());
+
+        let _ = mem_store.delete_evaluations_for_merchant(&scope).await;
+    }
+
+    #[tokio::test]
+    async fn test_postgres_concurrent_writer_and_verification_serialization() {
+        use esa_core::provider::PaymentAttemptRecord;
+        use esa_state::WebhookStore;
+
+        let db_url = match std::env::var("DATABASE_URL") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => return,
+        };
+
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(&db_url)
+            .await
+            .expect("DATABASE_URL was set but connecting to PostgreSQL failed");
+
+        esa_state::PostgresWebhookStore::init_schema(&pool)
+            .await
+            .unwrap();
+        let mem_store = PostgresPaymentMemoryStore::new(pool.clone());
+        mem_store.init_schema().await.unwrap();
+        let wh_store = esa_state::PostgresWebhookStore::new(pool.clone());
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let merchant_id = format!("merch_cser_{}", &suffix[..8]);
+        let scope = ExecutionScope::MerchantScoped {
+            merchant_id: merchant_id.clone(),
+        };
+        let p_ref = format!("pay_cser_{}", &suffix[..8]);
+        let tx_id = format!("tx_cser_{}", &suffix[..8]);
+        let evt_id = format!("evt_cser_{}", &suffix[..8]);
+        let now = Utc::now();
+
+        wh_store
+            .record_payment_attempt(&PaymentAttemptRecord {
+                transaction_id: tx_id.clone(),
+                merchant_id: merchant_id.clone(),
+                provider: "razorpay".to_string(),
+                provider_order_id: Some("ord_cser_1".to_string()),
+                payment_reference: Some(p_ref.clone()),
+                amount_minor: 20000,
+                currency: "INR".to_string(),
+                state: "captured".to_string(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let payload = serde_json::json!({
+            "event": "payment.captured",
+            "payload": { "payment": { "entity": { "id": p_ref.clone(), "amount": 20000, "currency": "INR", "status": "captured" } } }
+        });
+        let params = esa_state::WebhookEventParams {
+            provider: "razorpay",
+            provider_event_id: &evt_id,
+            event_type: esa_core::PaymentEventType::PaymentCaptured,
+            payment_id: &p_ref,
+            amount_minor: 20000,
+            currency: "INR",
+            refund_id: None,
+            refund_amount_minor: None,
+            refund_status: None,
+            payload: &payload,
+        };
+        wh_store.process_webhook_event(&params).await.unwrap();
+        wh_store.process_webhook_event(&params).await.unwrap();
+
+        let eval = mem_store
+            .record_evaluation(
+                OutcomeEvaluationRecord::new_pending(
+                    format!("inv_cser_{}", &suffix[..8]),
+                    merchant_id.clone(),
+                    p_ref.clone(),
+                    "razorpay".to_string(),
+                    "DUPLICATE_WEBHOOK_SUPPRESSED".to_string(),
+                    crate::provider::ProviderKind::Ollama,
+                    "deepseek-r1:1.5b".to_string(),
+                    false,
+                    CanonicalPaymentState::Captured,
+                )
+                .with_evidence_refs(vec![format!("webhook:{}", evt_id)]),
+            )
+            .await
+            .unwrap();
+        let res = TrustedResolutionRecord::from_evaluation(&eval);
+        let res = mem_store
+            .record_resolution(
+                res.clone(),
+                ResolutionAuditEvent {
+                    audit_id: format!("raud_cser_{}", Uuid::new_v4().simple()),
+                    resolution_id: res.resolution_id.clone(),
+                    evaluation_id: eval.evaluation_id.clone(),
+                    merchant_id: merchant_id.clone(),
+                    from_status: None,
+                    to_status: ResolutionStatus::Pending,
+                    actor: "system:payment_intelligence".to_string(),
+                    verification_method: "pending_investigation".to_string(),
+                    reason: "Initial pending resolution".to_string(),
+                    evidence_refs: eval.supporting_evidence_refs.clone(),
+                    evidence_provenance: vec![],
+                    promoted_memory_id: None,
+                    created_at: now,
+                },
+            )
+            .await
+            .unwrap();
+
+        let attempts = wh_store
+            .list_payment_attempts_for_merchant(Some(&merchant_id), 10)
+            .await
+            .unwrap();
+        let entity = wh_store.get_payment_record(&p_ref).await.unwrap();
+        let inboxes = wh_store
+            .list_inbox_events_for_payment(&p_ref, 10)
+            .await
+            .unwrap();
+        let audits = wh_store
+            .list_webhook_delivery_audits_for_payment(&merchant_id, &p_ref, 10)
+            .await
+            .unwrap();
+        let refunds = wh_store
+            .list_refunds_for_payment("razorpay", &p_ref)
+            .await
+            .unwrap();
+
+        let baseline_proof =
+            AuthoritativeOutcomeProof::from_authoritative_records_with_attempts_and_deliveries(
+                &scope,
+                &eval,
+                &attempts,
+                entity.as_ref(),
+                &inboxes,
+                &audits,
+                &refunds,
+            )
+            .unwrap();
+
+        // Scenario A: Concurrent writer acquires canonical lock, modifies evidence (inserts refund),
+        // holds lock briefly, and commits while verification is in flight.
+        let pool_w = pool.clone();
+        let p_ref_w = p_ref.clone();
+        let rf_id_a = format!("rf_cser_a_{}", &suffix[..8]);
+        let rf_id_a_clone = rf_id_a.clone();
+        let (lock_tx, lock_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let writer_handle = tokio::spawn(async move {
+            let mut wtx = pool_w.begin().await.unwrap();
+            esa_state::acquire_payment_evidence_lock(&mut wtx, &p_ref_w)
+                .await
+                .unwrap();
+            let _ = lock_tx.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            sqlx::query(
+                r#"
+                INSERT INTO payment_refunds (provider, refund_id, payment_id, amount_minor, currency, status, applied_to_balance)
+                VALUES ('razorpay', $1, $2, 1000, 'INR', 'pending', false);
+                "#,
+            )
+            .bind(&rf_id_a_clone)
+            .bind(&p_ref_w)
+            .execute(&mut *wtx)
+            .await
+            .unwrap();
+            wtx.commit().await.unwrap();
+        });
+
+        lock_rx.await.unwrap();
+        let verify_err = mem_store
+            .verify_and_promote_outcome(&scope, baseline_proof.clone())
+            .await
+            .unwrap_err();
+        writer_handle.await.unwrap();
+
+        assert_eq!(verify_err.category, InferenceErrorCategory::InvalidResponse);
+        assert!(verify_err.message.contains("diverged"));
+
+        // Rejected proof must create neither episodic memory nor a Verified promotion audit!
+        let mem_count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM esa_memory_records WHERE scope = 'merchant' AND merchant_id = $1;",
+        )
+        .bind(&merchant_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            mem_count.0, 0,
+            "Rejected proof must not promote episodic memory"
+        );
+
+        let verified_audit_count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM esa_resolution_audit_log WHERE resolution_id = $1 AND to_status = 'verified';",
+        )
+        .bind(&res.resolution_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            verified_audit_count.0, 0,
+            "Rejected proof must not record a verified promotion audit"
+        );
+
+        // Scenario B: Race reserve_refund against verify_and_promote_outcome using a fresh proof.
+        let refunds_after_a = wh_store
+            .list_refunds_for_payment("razorpay", &p_ref)
+            .await
+            .unwrap();
+        let fresh_proof =
+            AuthoritativeOutcomeProof::from_authoritative_records_with_attempts_and_deliveries(
+                &scope,
+                &eval,
+                &attempts,
+                entity.as_ref(),
+                &inboxes,
+                &audits,
+                &refunds_after_a,
+            )
+            .unwrap();
+
+        let rf_id_b = format!("rf_cser_b_{}", &suffix[..8]);
+        let (res_refund, res_verify) = tokio::join!(
+            wh_store.reserve_refund("razorpay", &p_ref, &rf_id_b, 2000, "INR"),
+            mem_store.verify_and_promote_outcome(&scope, fresh_proof)
+        );
+        res_refund.expect("reserve_refund must succeed cleanly");
+
+        match res_verify {
+            Ok((verified_eval, promoted_mem)) => {
+                // Verification won the canonical lock first: promoted 1 episodic memory
+                assert!(promoted_mem.is_some());
+                assert!(verified_eval.promoted_memory_id.is_some());
+                let mem_c: (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM esa_memory_records WHERE scope = 'merchant' AND merchant_id = $1;",
+                )
+                .bind(&merchant_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(mem_c.0, 1);
+            }
+            Err(err) => {
+                // reserve_refund won the canonical lock first: verification rejected stale proof
+                assert_eq!(err.category, InferenceErrorCategory::InvalidResponse);
+                assert!(err.message.contains("diverged"));
+                let mem_c: (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM esa_memory_records WHERE scope = 'merchant' AND merchant_id = $1;",
+                )
+                .bind(&merchant_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(mem_c.0, 0);
+                let v_aud_c: (i64,) = sqlx::query_as(
+                    "SELECT COUNT(*) FROM esa_resolution_audit_log WHERE resolution_id = $1 AND to_status = 'verified';",
+                )
+                .bind(&res.resolution_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(v_aud_c.0, 0);
+            }
+        }
+
+        let _ = mem_store.delete_evaluations_for_merchant(&scope).await;
     }
 }

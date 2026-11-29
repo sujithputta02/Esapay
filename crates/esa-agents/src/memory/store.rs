@@ -113,18 +113,20 @@ pub(crate) async fn verify_outcome_from_webhook_store(
             )
         })?;
 
-    let attempt = attempts
+    let matching_attempts: Vec<_> = attempts
         .into_iter()
-        .find(|a| {
+        .filter(|a| {
             a.payment_reference.as_deref() == Some(eval.payment_reference.as_str())
                 || a.transaction_id == eval.payment_reference
         })
-        .ok_or_else(|| {
-            InferenceError::new(
-                InferenceErrorCategory::NotFound,
-                "Authoritative payment attempt not found for evaluation",
-            )
-        })?;
+        .collect();
+
+    let attempt = matching_attempts.first().cloned().ok_or_else(|| {
+        InferenceError::new(
+            InferenceErrorCategory::NotFound,
+            "Authoritative payment attempt not found for evaluation",
+        )
+    })?;
 
     let payment_entity = if let Some(ref pref) = attempt.payment_reference {
         webhook_store.get_payment_record(pref).await.map_err(|e| {
@@ -182,10 +184,10 @@ pub(crate) async fn verify_outcome_from_webhook_store(
         Vec::new()
     };
 
-    let proof = AuthoritativeOutcomeProof::from_authoritative_records_with_deliveries(
+    let proof = AuthoritativeOutcomeProof::from_authoritative_records_with_attempts_and_deliveries(
         scope,
         &eval,
-        &attempt,
+        &matching_attempts,
         payment_entity.as_ref(),
         &inbox_events,
         &delivery_audits,

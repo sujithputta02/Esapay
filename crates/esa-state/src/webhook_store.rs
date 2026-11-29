@@ -363,6 +363,31 @@ pub trait WebhookStore: Send + Sync {
     }
 }
 
+/// Canonical PostgreSQL transaction-scoped advisory lock key for a payment evidence boundary.
+/// Shared by all writers (`payment_records`, `payment_attempts`, `webhook_inbox`,
+/// `webhook_delivery_audit`, `payment_refunds`) and by Phase 4 verification/promotion.
+pub fn payment_evidence_lock_key(payment_id: &str) -> String {
+    format!("esa_pay_evidence:{}", payment_id.trim())
+}
+
+/// Acquires the canonical payment-scoped PostgreSQL advisory transaction lock inside `tx`.
+pub async fn acquire_payment_evidence_lock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    payment_id: &str,
+) -> Result<(), WebhookStoreError> {
+    let clean = payment_id.trim();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let key = payment_evidence_lock_key(clean);
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1));")
+        .bind(&key)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+    Ok(())
+}
+
 /// Durable PostgreSQL-backed implementation of WebhookStore
 pub struct PostgresWebhookStore {
     pool: PgPool,
@@ -1064,6 +1089,10 @@ impl PostgresWebhookStore {
             .begin()
             .await
             .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+
+        if let Some(pid) = payment_id {
+            acquire_payment_evidence_lock(&mut tx, pid).await?;
+        }
         let rec = Self::insert_delivery_audit_in_tx(
             &mut tx,
             merchant_id_override,
@@ -1104,6 +1133,9 @@ impl PostgresWebhookStore {
             .begin()
             .await
             .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+
+        // Acquire canonical payment-scoped advisory lock BEFORE any inbox, payment, refund, or audit mutation.
+        acquire_payment_evidence_lock(&mut tx, payment_id).await?;
 
         // 1. Atomic insertion with unique constraint over (provider, provider_event_id)
         let insert_res = sqlx::query(
@@ -1337,16 +1369,8 @@ impl PostgresWebhookStore {
             }
         }
 
-        // 2B. Serialize concurrent webhook events for the same (provider, payment_id)
-        // using a PostgreSQL transaction-scoped advisory lock.
-        // This guarantees that when payment_records has no row yet, concurrent events
-        // for the same payment are strictly serialized and cannot race to insert uncoordinated rows.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('payment:' || $1), hashtext($2));")
-            .bind(provider)
-            .bind(payment_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+        // 2B. Canonical payment-scoped advisory lock (`esa_pay_evidence:{payment_id}`) was already
+        // acquired at transaction start, strictly serializing all mutations for this payment.
 
         // 3. Validate refund event status upfront before state mutations
         if esa_core::payment_state::is_refund_event(&event_type) {
@@ -2059,15 +2083,55 @@ impl WebhookStore for PostgresWebhookStore {
         &self,
         attempt: &PaymentAttemptRecord,
     ) -> Result<(), WebhookStoreError> {
-        if let Some(existing) = self.get_payment_attempt(&attempt.transaction_id).await? {
-            if existing.merchant_id != attempt.merchant_id
-                || existing.provider != attempt.provider
-                || existing.amount_minor != attempt.amount_minor
-                || existing.currency != attempt.currency
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+
+        let lock_key = attempt
+            .payment_reference
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&attempt.transaction_id);
+        acquire_payment_evidence_lock(&mut tx, lock_key).await?;
+
+        let existing_opt = sqlx::query(
+            r#"
+            SELECT transaction_id, merchant_id, provider, provider_order_id,
+                   payment_reference, amount_minor, currency, state, created_at, updated_at
+            FROM payment_attempts
+            WHERE transaction_id = $1
+            FOR UPDATE;
+            "#,
+        )
+        .bind(&attempt.transaction_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+
+        if let Some(r) = existing_opt {
+            let existing_merchant_id: String = r.get("merchant_id");
+            let existing_provider: String = r.get("provider");
+            let existing_amount_minor: i64 = r.get("amount_minor");
+            let existing_currency: String = r.get("currency");
+            let existing_pref: Option<String> = r.get("payment_reference");
+
+            if let Some(ref epref) = existing_pref {
+                if !epref.trim().is_empty() && epref.trim() != lock_key {
+                    acquire_payment_evidence_lock(&mut tx, epref).await?;
+                }
+            }
+
+            if existing_merchant_id != attempt.merchant_id
+                || existing_provider != attempt.provider
+                || (existing_amount_minor as u64) != attempt.amount_minor
+                || existing_currency != attempt.currency
             {
                 return Err(WebhookStoreError::Conflict(format!(
                     "Payment attempt {} immutable identity conflict: existing (merchant: {}, provider: {}, amount: {}, currency: {}) vs incoming (merchant: {}, provider: {}, amount: {}, currency: {})",
-                    attempt.transaction_id, existing.merchant_id, existing.provider, existing.amount_minor, existing.currency,
+                    attempt.transaction_id, existing_merchant_id, existing_provider, existing_amount_minor, existing_currency,
                     attempt.merchant_id, attempt.provider, attempt.amount_minor, attempt.currency
                 )));
             }
@@ -2084,7 +2148,10 @@ impl WebhookStore for PostgresWebhookStore {
                 .bind(&attempt.provider_order_id)
                 .bind(&attempt.payment_reference)
                 .bind(&attempt.state)
-                .execute(&self.pool)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+            tx.commit()
                 .await
                 .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
             return Ok(());
@@ -2116,7 +2183,7 @@ impl WebhookStore for PostgresWebhookStore {
             .bind(&attempt.state)
             .bind(attempt.created_at)
             .bind(attempt.updated_at)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
 
@@ -2126,6 +2193,9 @@ impl WebhookStore for PostgresWebhookStore {
                 attempt.transaction_id
             )));
         }
+        tx.commit()
+            .await
+            .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
         Ok(())
     }
 
@@ -2209,6 +2279,40 @@ impl WebhookStore for PostgresWebhookStore {
         state: &str,
         payment_reference: Option<&str>,
     ) -> Result<(), WebhookStoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+
+        if let Some(pref) = payment_reference.map(str::trim).filter(|s| !s.is_empty()) {
+            acquire_payment_evidence_lock(&mut tx, pref).await?;
+        } else {
+            let existing_ref: Option<(String, Option<String>)> = sqlx::query_as(
+                r#"
+                SELECT transaction_id, payment_reference
+                FROM payment_attempts
+                WHERE transaction_id = $1 OR provider_order_id = $1
+                LIMIT 1;
+                "#,
+            )
+            .bind(transaction_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+
+            if let Some((tid, pref_opt)) = existing_ref {
+                let lock_target = pref_opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&tid);
+                acquire_payment_evidence_lock(&mut tx, lock_target).await?;
+            } else {
+                acquire_payment_evidence_lock(&mut tx, transaction_id).await?;
+            }
+        }
+
         let q = r#"
             UPDATE payment_attempts
             SET state = $2,
@@ -2220,7 +2324,10 @@ impl WebhookStore for PostgresWebhookStore {
             .bind(transaction_id)
             .bind(state)
             .bind(payment_reference)
-            .execute(&self.pool)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+        tx.commit()
             .await
             .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
         Ok(())
@@ -2389,6 +2496,9 @@ impl WebhookStore for PostgresWebhookStore {
             .await
             .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
 
+        // Acquire canonical payment-scoped advisory lock BEFORE any inbox, payment, refund, or audit mutation.
+        acquire_payment_evidence_lock(&mut tx, payment_id).await?;
+
         // 1. Lock payment record FOR UPDATE
         let payment_row_opt = sqlx::query(
             r#"
@@ -2474,7 +2584,7 @@ impl WebhookStore for PostgresWebhookStore {
         // 3. Sum outstanding pending reservations for this payment
         let pending_sum_row = sqlx::query(
             r#"
-            SELECT COALESCE(SUM(amount_minor), 0) as pending_sum
+            SELECT COALESCE(SUM(amount_minor), 0)::BIGINT as pending_sum
             FROM payment_refunds
             WHERE provider = $1 AND payment_id = $2 AND status = 'pending' AND applied_to_balance = false;
             "#,
