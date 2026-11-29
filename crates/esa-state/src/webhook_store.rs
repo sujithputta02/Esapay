@@ -412,28 +412,77 @@ impl PostgresWebhookStore {
             .await
             .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
 
-        // Fast-path: if all tables and migrated columns already exist, skip DDL to avoid
-        // ShareUpdateExclusiveLock/AccessExclusiveLock contention against concurrent DML.
+        // Fast-path: verify all required tables, migrated columns, constraints (including
+        // composite PK on payment_refunds), and indexes in current_schema() before skipping DDL.
         let already_initialized: bool = sqlx::query_scalar(
             r#"
             SELECT
-                to_regclass('public.webhook_inbox') IS NOT NULL
-                AND to_regclass('public.payment_records') IS NOT NULL
-                AND to_regclass('public.payment_refunds') IS NOT NULL
-                AND to_regclass('public.payment_attempts') IS NOT NULL
-                AND to_regclass('public.webhook_delivery_audit') IS NOT NULL
+                to_regclass(current_schema() || '.webhook_inbox') IS NOT NULL
+                AND to_regclass(current_schema() || '.payment_records') IS NOT NULL
+                AND to_regclass(current_schema() || '.payment_refunds') IS NOT NULL
+                AND to_regclass(current_schema() || '.payment_attempts') IS NOT NULL
+                AND to_regclass(current_schema() || '.webhook_delivery_audit') IS NOT NULL
                 AND EXISTS (
                     SELECT 1 FROM information_schema.columns
-                    WHERE table_schema = 'public' AND table_name = 'payment_refunds' AND column_name = 'applied_to_balance'
+                    WHERE table_schema = current_schema() AND table_name = 'payment_refunds' AND column_name = 'applied_to_balance'
                 )
                 AND EXISTS (
                     SELECT 1 FROM information_schema.columns
-                    WHERE table_schema = 'public' AND table_name = 'webhook_inbox' AND column_name = 'refund_id'
+                    WHERE table_schema = current_schema() AND table_name = 'webhook_inbox' AND column_name = 'refund_id'
                 )
                 AND EXISTS (
                     SELECT 1 FROM information_schema.columns
-                    WHERE table_schema = 'public' AND table_name = 'payment_records' AND column_name = 'refunds'
-                );
+                    WHERE table_schema = current_schema() AND table_name = 'payment_records' AND column_name = 'refunds'
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM information_schema.table_constraints tc
+                    JOIN information_schema.key_column_usage kcu
+                      ON tc.constraint_name = kcu.constraint_name
+                     AND tc.table_schema = kcu.table_schema
+                     AND tc.table_name = kcu.table_name
+                    WHERE tc.table_schema = current_schema()
+                      AND tc.table_name = 'payment_refunds'
+                      AND tc.constraint_type = 'PRIMARY KEY'
+                    GROUP BY tc.constraint_name
+                    HAVING COUNT(*) = 2
+                       AND MIN(CASE WHEN kcu.ordinal_position = 1 THEN kcu.column_name END) = 'provider'
+                       AND MIN(CASE WHEN kcu.ordinal_position = 2 THEN kcu.column_name END) = 'refund_id'
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM information_schema.table_constraints tc
+                    JOIN information_schema.key_column_usage kcu
+                      ON tc.constraint_name = kcu.constraint_name
+                     AND tc.table_schema = kcu.table_schema
+                     AND tc.table_name = kcu.table_name
+                    WHERE tc.table_schema = current_schema()
+                      AND tc.table_name = 'webhook_inbox'
+                      AND tc.constraint_type = 'UNIQUE'
+                    GROUP BY tc.constraint_name
+                    HAVING COUNT(*) = 2
+                       AND BOOL_AND(kcu.column_name IN ('provider', 'provider_event_id'))
+                )
+                AND (
+                    SELECT COUNT(DISTINCT indexname)
+                    FROM pg_indexes
+                    WHERE schemaname = current_schema()
+                      AND indexname IN (
+                          'idx_webhook_inbox_provider_event',
+                          'idx_webhook_inbox_payment_id',
+                          'idx_webhook_inbox_unapplied',
+                          'idx_payment_records_provider',
+                          'idx_payment_refunds_payment_id',
+                          'idx_payment_refunds_provider_payment',
+                          'idx_payment_attempts_provider_order',
+                          'idx_payment_attempts_merchant',
+                          'idx_payment_attempts_reference',
+                          'idx_webhook_delivery_audit_provider_event',
+                          'idx_webhook_delivery_audit_merchant',
+                          'idx_webhook_delivery_audit_payment',
+                          'idx_webhook_delivery_audit_original'
+                      )
+                ) = 13;
             "#,
         )
         .fetch_one(&mut *tx)
@@ -500,8 +549,9 @@ impl PostgresWebhookStore {
                 SELECT tc.constraint_name INTO v_pk_name
                 FROM information_schema.table_constraints tc
                 JOIN information_schema.key_column_usage kcu 
-                  ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-                WHERE tc.table_name = 'payment_refunds' 
+                  ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name
+                WHERE tc.table_schema = current_schema()
+                  AND tc.table_name = 'payment_refunds' 
                   AND tc.constraint_type = 'PRIMARY KEY'
                 GROUP BY tc.constraint_name
                 HAVING COUNT(*) = 1 AND MAX(kcu.column_name) = 'refund_id';
@@ -513,7 +563,7 @@ impl PostgresWebhookStore {
 
                 IF NOT EXISTS (
                     SELECT 1 FROM information_schema.columns 
-                    WHERE table_name = 'payment_refunds' AND column_name = 'applied_to_balance'
+                    WHERE table_schema = current_schema() AND table_name = 'payment_refunds' AND column_name = 'applied_to_balance'
                 ) THEN
                     ALTER TABLE payment_refunds ADD COLUMN applied_to_balance BOOLEAN NOT NULL DEFAULT FALSE;
                 END IF;
@@ -8618,5 +8668,206 @@ mod tests {
             .await
             .unwrap();
         assert!(cross.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_postgres_init_schema_migrates_legacy_refund_pk_and_partial_tables() {
+        let db_url = match std::env::var("DATABASE_URL") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => return,
+        };
+
+        let admin_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&db_url)
+            .await
+            .expect("DATABASE_URL was set but connecting to PostgreSQL failed");
+
+        let schema_name = format!(
+            "test_wh_mig_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        sqlx::query(&format!("CREATE SCHEMA {};", schema_name))
+            .execute(&admin_pool)
+            .await
+            .unwrap();
+
+        let schema_for_hook = schema_name.clone();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(move |conn, _meta| {
+                let s = schema_for_hook.clone();
+                Box::pin(async move {
+                    sqlx::query(&format!("SET search_path TO {};", s))
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&db_url)
+            .await
+            .unwrap();
+
+        // Seed legacy schema:
+        // - payment_refunds with single-column PK (refund_id) and NO applied_to_balance column
+        // - webhook_inbox WITHOUT refund_id column
+        // - payment_records WITHOUT refunds column
+        // - missing payment_attempts & webhook_delivery_audit tables
+        sqlx::query(
+            r#"
+            CREATE TABLE payment_refunds (
+                provider VARCHAR(64) NOT NULL,
+                refund_id VARCHAR(255) PRIMARY KEY,
+                payment_id VARCHAR(255) NOT NULL,
+                amount_minor BIGINT NOT NULL,
+                currency VARCHAR(10) NOT NULL,
+                status VARCHAR(50) NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO payment_refunds (provider, refund_id, payment_id, amount_minor, currency, status)
+            VALUES ('razorpay', 'rf_legacy_1', 'pay_legacy_1', 5000, 'INR', 'processed');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            r#"
+            CREATE TABLE webhook_inbox (
+                id BIGSERIAL PRIMARY KEY,
+                provider VARCHAR(64) NOT NULL,
+                provider_event_id VARCHAR(255) NOT NULL,
+                event_type VARCHAR(100) NOT NULL,
+                payment_id VARCHAR(255),
+                payload JSONB NOT NULL,
+                status VARCHAR(50) NOT NULL,
+                error_message TEXT,
+                received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                processed_at TIMESTAMPTZ,
+                CONSTRAINT uq_webhook_inbox_provider_event UNIQUE (provider, provider_event_id)
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO webhook_inbox (provider, provider_event_id, event_type, payment_id, payload, status)
+            VALUES ('razorpay', 'evt_legacy_1', 'PaymentCaptured', 'pay_legacy_1', '{}'::jsonb, 'processed');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            r#"
+            CREATE TABLE payment_records (
+                payment_id VARCHAR(255) PRIMARY KEY,
+                provider VARCHAR(64) NOT NULL,
+                state VARCHAR(50) NOT NULL,
+                amount_minor BIGINT NOT NULL,
+                currency VARCHAR(10) NOT NULL,
+                refunded_amount_minor BIGINT NOT NULL DEFAULT 0,
+                events_seen JSONB NOT NULL DEFAULT '[]'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO payment_records (payment_id, provider, state, amount_minor, currency, refunded_amount_minor)
+            VALUES ('pay_legacy_1', 'razorpay', 'CAPTURED', 10000, 'INR', 5000);
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Run real init_schema() -> must NOT take fast-path; must migrate PK, columns, tables, and indexes
+        PostgresWebhookStore::init_schema(&pool).await.unwrap();
+
+        // Verify composite PK (provider, refund_id) on payment_refunds
+        let pk_cols: Vec<(String, i32)> = sqlx::query_as(
+            r#"
+            SELECT kcu.column_name::text, kcu.ordinal_position::int
+            FROM information_schema.table_constraints tc
+            JOIN information_schema.key_column_usage kcu
+              ON tc.constraint_name = kcu.constraint_name
+             AND tc.table_schema = kcu.table_schema
+             AND tc.table_name = kcu.table_name
+            WHERE tc.table_schema = current_schema()
+              AND tc.table_name = 'payment_refunds'
+              AND tc.constraint_type = 'PRIMARY KEY'
+            ORDER BY kcu.ordinal_position ASC;
+            "#,
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            pk_cols,
+            vec![("provider".to_string(), 1), ("refund_id".to_string(), 2)]
+        );
+
+        // Verify existing data preserved & applied_to_balance added
+        let preserved_refund: (String, String, i64, bool) = sqlx::query_as(
+            "SELECT provider, refund_id, amount_minor, applied_to_balance FROM payment_refunds WHERE refund_id = 'rf_legacy_1';",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            preserved_refund,
+            (
+                "razorpay".to_string(),
+                "rf_legacy_1".to_string(),
+                5000,
+                false
+            )
+        );
+
+        // Same refund_id under a different provider is now allowed by composite PK
+        sqlx::query(
+            r#"
+            INSERT INTO payment_refunds (provider, refund_id, payment_id, amount_minor, currency, status)
+            VALUES ('cashfree', 'rf_legacy_1', 'pay_cf_1', 2500, 'INR', 'pending');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Missing tables & columns were created
+        let has_audit_tbl: bool = sqlx::query_scalar(
+            "SELECT to_regclass(current_schema() || '.webhook_delivery_audit') IS NOT NULL;",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(has_audit_tbl);
+
+        // Second init_schema() call cleanly takes fast-path
+        PostgresWebhookStore::init_schema(&pool).await.unwrap();
+
+        pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {} CASCADE;", schema_name))
+            .execute(&admin_pool)
+            .await
+            .unwrap();
     }
 }

@@ -49,18 +49,67 @@ impl PaymentMemoryStore for PostgresPaymentMemoryStore {
         let already_initialized: bool = sqlx::query_scalar(
             r#"
             SELECT
-                to_regclass('public.esa_memory_records') IS NOT NULL
-                AND to_regclass('public.esa_experience_evaluations') IS NOT NULL
-                AND to_regclass('public.esa_trusted_resolutions') IS NOT NULL
-                AND to_regclass('public.esa_resolution_audit_log') IS NOT NULL
+                to_regclass(current_schema() || '.esa_memory_records') IS NOT NULL
+                AND to_regclass(current_schema() || '.esa_experience_evaluations') IS NOT NULL
+                AND to_regclass(current_schema() || '.esa_trusted_resolutions') IS NOT NULL
+                AND to_regclass(current_schema() || '.esa_resolution_audit_log') IS NOT NULL
                 AND EXISTS (
                     SELECT 1 FROM information_schema.columns
-                    WHERE table_schema = 'public' AND table_name = 'esa_memory_records' AND column_name = 'provenance'
+                    WHERE table_schema = current_schema() AND table_name = 'esa_memory_records' AND column_name = 'provenance'
                 )
                 AND EXISTS (
                     SELECT 1 FROM information_schema.columns
-                    WHERE table_schema = 'public' AND table_name = 'esa_experience_evaluations' AND column_name = 'supporting_evidence_refs'
-                );
+                    WHERE table_schema = current_schema() AND table_name = 'esa_experience_evaluations' AND column_name = 'expires_at'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = current_schema() AND table_name = 'esa_experience_evaluations' AND column_name = 'supporting_evidence_refs'
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM information_schema.table_constraints tc
+                    JOIN information_schema.key_column_usage kcu
+                      ON tc.constraint_name = kcu.constraint_name
+                     AND tc.table_schema = kcu.table_schema
+                     AND tc.table_name = kcu.table_name
+                    WHERE tc.table_schema = current_schema()
+                      AND tc.table_name = 'esa_trusted_resolutions'
+                      AND tc.constraint_type = 'UNIQUE'
+                    GROUP BY tc.constraint_name
+                    HAVING COUNT(*) = 1 AND MAX(kcu.column_name) = 'evaluation_id'
+                )
+                AND EXISTS (
+                    SELECT 1
+                    FROM pg_index i
+                    JOIN pg_class idx ON idx.oid = i.indexrelid
+                    JOIN pg_class tbl ON tbl.oid = i.indrelid
+                    JOIN pg_namespace ns ON ns.oid = idx.relnamespace
+                    WHERE ns.nspname = current_schema()
+                      AND tbl.relname = 'esa_experience_evaluations'
+                      AND idx.relname = 'idx_esa_eval_promoted_memory'
+                      AND i.indisunique = TRUE
+                      AND i.indisvalid = TRUE
+                      AND i.indpred IS NOT NULL
+                      AND pg_get_indexdef(idx.oid) ~* '^CREATE UNIQUE INDEX .* ON .*esa_experience_evaluations .* \(promoted_memory_id\) WHERE \(promoted_memory_id IS NOT NULL\)$'
+                )
+                AND (
+                    SELECT COUNT(DISTINCT indexname)
+                    FROM pg_indexes
+                    WHERE schemaname = current_schema()
+                      AND indexname IN (
+                          'idx_esa_memory_scope_merchant',
+                          'idx_esa_memory_type_provider',
+                          'idx_esa_memory_lifecycle',
+                          'idx_esa_memory_expires',
+                          'idx_esa_eval_merchant',
+                          'idx_esa_eval_expires',
+                          'idx_esa_eval_promoted_memory',
+                          'idx_esa_res_merchant_status',
+                          'idx_esa_res_payment',
+                          'idx_esa_res_audit_res',
+                          'idx_esa_res_audit_merchant'
+                      )
+                ) = 11;
             "#,
         )
         .fetch_one(&mut *tx)
@@ -132,6 +181,24 @@ impl PaymentMemoryStore for PostgresPaymentMemoryStore {
             "ALTER TABLE esa_memory_records ADD COLUMN IF NOT EXISTS provenance JSONB;",
             "CREATE INDEX IF NOT EXISTS idx_esa_eval_merchant ON esa_experience_evaluations(merchant_id, created_at DESC);",
             "CREATE INDEX IF NOT EXISTS idx_esa_eval_expires ON esa_experience_evaluations(expires_at);",
+            r#"
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1
+                    FROM pg_index i
+                    JOIN pg_class idx ON idx.oid = i.indexrelid
+                    JOIN pg_class tbl ON tbl.oid = i.indrelid
+                    JOIN pg_namespace ns ON ns.oid = idx.relnamespace
+                    WHERE ns.nspname = current_schema()
+                      AND tbl.relname = 'esa_experience_evaluations'
+                      AND idx.relname = 'idx_esa_eval_promoted_memory'
+                      AND (NOT i.indisunique OR NOT i.indisvalid OR i.indpred IS NULL)
+                ) THEN
+                    EXECUTE 'DROP INDEX ' || quote_ident(current_schema()) || '.idx_esa_eval_promoted_memory';
+                END IF;
+            END $$;
+            "#,
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_esa_eval_promoted_memory ON esa_experience_evaluations(promoted_memory_id) WHERE promoted_memory_id IS NOT NULL;",
             r#"
             CREATE TABLE IF NOT EXISTS esa_trusted_resolutions (
@@ -3441,5 +3508,220 @@ mod tests {
         assert!(promoted_mem.is_some());
 
         let _ = mem_store.delete_evaluations_for_merchant(&scope).await;
+    }
+
+    #[tokio::test]
+    async fn test_postgres_init_schema_repairs_partial_schema_and_corrupted_promoted_index() {
+        let db_url = match std::env::var("DATABASE_URL") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => return,
+        };
+
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&db_url)
+            .await
+            .expect("DATABASE_URL was set but connecting to PostgreSQL failed");
+
+        let schema_name = format!(
+            "test_mem_mig_{}",
+            &Uuid::new_v4().simple().to_string()[..12]
+        );
+        sqlx::query(&format!("CREATE SCHEMA {};", schema_name))
+            .execute(&admin_pool)
+            .await
+            .unwrap();
+
+        let schema_for_hook = schema_name.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(move |conn, _meta| {
+                let s = schema_for_hook.clone();
+                Box::pin(async move {
+                    sqlx::query(&format!("SET search_path TO {};", s))
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&db_url)
+            .await
+            .unwrap();
+
+        // Seed partial legacy memory schema:
+        // - esa_memory_records WITHOUT provenance column
+        // - esa_experience_evaluations WITHOUT expires_at / supporting_evidence_refs
+        // - idx_esa_eval_promoted_memory created as a NON-UNIQUE, NON-PARTIAL index
+        sqlx::query(
+            r#"
+            CREATE TABLE esa_memory_records (
+                memory_id VARCHAR(128) PRIMARY KEY,
+                memory_type VARCHAR(32) NOT NULL,
+                scope VARCHAR(32) NOT NULL,
+                merchant_id VARCHAR(255),
+                provider VARCHAR(64),
+                incident_category VARCHAR(128) NOT NULL,
+                lifecycle_state VARCHAR(64),
+                title VARCHAR(255) NOT NULL,
+                summary TEXT NOT NULL,
+                resolution TEXT,
+                source_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+                verification_status VARCHAR(32) NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                expires_at TIMESTAMPTZ
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO esa_memory_records (
+                memory_id, memory_type, scope, merchant_id, provider,
+                incident_category, title, summary, verification_status
+            ) VALUES (
+                'mem_legacy_1', 'semantic', 'merchant', 'm_leg', 'razorpay',
+                'HEALTHY_COMPLETED', 'Legacy record', 'Preserved summary', 'verified'
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            r#"
+            CREATE TABLE esa_experience_evaluations (
+                evaluation_id VARCHAR(128) PRIMARY KEY,
+                investigation_id VARCHAR(128) NOT NULL,
+                merchant_id VARCHAR(255) NOT NULL,
+                payment_reference VARCHAR(255) NOT NULL,
+                provider VARCHAR(64) NOT NULL,
+                recommended_root_cause VARCHAR(128) NOT NULL,
+                inference_provider VARCHAR(64) NOT NULL,
+                model_id VARCHAR(255) NOT NULL,
+                deterministic_fallback_used BOOLEAN NOT NULL DEFAULT FALSE,
+                observed_authoritative_state VARCHAR(64) NOT NULL,
+                verified_outcome_state VARCHAR(64),
+                accuracy VARCHAR(32) NOT NULL,
+                promoted_memory_id VARCHAR(128),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                verified_at TIMESTAMPTZ
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Non-unique, non-partial wrong index with the same name
+        sqlx::query(
+            "CREATE INDEX idx_esa_eval_promoted_memory ON esa_experience_evaluations(promoted_memory_id);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO esa_experience_evaluations (
+                evaluation_id, investigation_id, merchant_id, payment_reference, provider,
+                recommended_root_cause, inference_provider, model_id,
+                observed_authoritative_state, accuracy, promoted_memory_id
+            ) VALUES (
+                'eval_leg_1', 'inv_leg_1', 'm_leg', 'pay_leg_1', 'razorpay',
+                'HEALTHY_COMPLETED', 'ollama', 'm1', 'captured', 'pending', NULL
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Run real init_schema() -> must NOT take fast-path; must add columns, create missing tables,
+        // and replace the corrupted non-unique idx_esa_eval_promoted_memory with the unique partial index.
+        let store = PostgresPaymentMemoryStore::new(pool.clone());
+        store.init_schema().await.unwrap();
+
+        // Existing rows preserved
+        let mem_title: String = sqlx::query_scalar(
+            "SELECT title FROM esa_memory_records WHERE memory_id = 'mem_legacy_1';",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(mem_title, "Legacy record");
+
+        // idx_esa_eval_promoted_memory is now unique and partial
+        let idx_ok: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_index i
+                JOIN pg_class idx ON idx.oid = i.indexrelid
+                JOIN pg_class tbl ON tbl.oid = i.indrelid
+                JOIN pg_namespace ns ON ns.oid = idx.relnamespace
+                WHERE ns.nspname = current_schema()
+                  AND tbl.relname = 'esa_experience_evaluations'
+                  AND idx.relname = 'idx_esa_eval_promoted_memory'
+                  AND i.indisunique = TRUE
+                  AND i.indisvalid = TRUE
+                  AND i.indpred IS NOT NULL
+                  AND pg_get_indexdef(idx.oid) ~* '^CREATE UNIQUE INDEX .* ON .*esa_experience_evaluations .* \(promoted_memory_id\) WHERE \(promoted_memory_id IS NOT NULL\)$'
+            );
+            "#,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            idx_ok,
+            "idx_esa_eval_promoted_memory must be repaired to a unique partial index"
+        );
+
+        // Multiple NULL promoted_memory_id rows are allowed, but duplicate non-null promoted_memory_id fails
+        sqlx::query(
+            r#"
+            INSERT INTO esa_experience_evaluations (
+                evaluation_id, investigation_id, merchant_id, payment_reference, provider,
+                recommended_root_cause, inference_provider, model_id,
+                observed_authoritative_state, accuracy, promoted_memory_id
+            ) VALUES
+                ('eval_leg_2', 'inv_leg_2', 'm_leg', 'pay_leg_2', 'razorpay', 'HEALTHY_COMPLETED', 'ollama', 'm1', 'captured', 'pending', NULL),
+                ('eval_leg_3', 'inv_leg_3', 'm_leg', 'pay_leg_3', 'razorpay', 'HEALTHY_COMPLETED', 'ollama', 'm1', 'captured', 'correct', 'mem_unique_1');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let dup_promo = sqlx::query(
+            r#"
+            INSERT INTO esa_experience_evaluations (
+                evaluation_id, investigation_id, merchant_id, payment_reference, provider,
+                recommended_root_cause, inference_provider, model_id,
+                observed_authoritative_state, accuracy, promoted_memory_id
+            ) VALUES (
+                'eval_leg_4', 'inv_leg_4', 'm_leg', 'pay_leg_4', 'razorpay',
+                'HEALTHY_COMPLETED', 'ollama', 'm1', 'captured', 'correct', 'mem_unique_1'
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await;
+        assert!(
+            dup_promo.is_err(),
+            "Unique partial index must reject duplicate non-null promoted_memory_id"
+        );
+
+        // Second init_schema() call cleanly takes fast-path
+        store.init_schema().await.unwrap();
+
+        pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {} CASCADE;", schema_name))
+            .execute(&admin_pool)
+            .await
+            .unwrap();
     }
 }
