@@ -739,9 +739,75 @@ impl ActionGateway {
     }
 }
 
+impl esa_policy::SafetyGatewayExecutor for ActionGateway {
+    fn execute_safety_proposal<'a>(
+        &'a self,
+        proposal: &'a ActionProposal,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = EsaResult<esa_policy::SafetyGatewayOutcome>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let res = self.execute_with_verdict(proposal).await?;
+            let (executed, execution_succeeded, execution_error) = match res.execution {
+                Some(ref exec) => match exec.outcome {
+                    Some(ActionOutcome::Success) => (true, true, None),
+                    Some(ActionOutcome::Failed)
+                    | Some(ActionOutcome::RolledBack)
+                    | Some(ActionOutcome::Partial) => (true, false, exec.error_message.clone()),
+                    None => (false, false, exec.error_message.clone()),
+                },
+                None => (false, false, None),
+            };
+            Ok(esa_policy::SafetyGatewayOutcome {
+                verdict: res.verdict,
+                executed,
+                execution_succeeded,
+                execution_error,
+                explanation: res.explanation,
+            })
+        })
+    }
+}
+
+/// Constructs a `SafetyTestRunner` wired to the real `ActionGateway` execution pipeline.
+pub fn create_safety_test_runner() -> esa_policy::SafetyTestRunner {
+    let factory: esa_policy::SafetyGatewayFactory = Arc::new(
+        |state_fabric, policy_engine, decision_verifier, audit_store| {
+            Arc::new(ActionGateway::new(
+                state_fabric,
+                policy_engine,
+                decision_verifier,
+                audit_store,
+            ))
+        },
+    );
+    esa_policy::SafetyTestRunner::with_gateway_factory(factory)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_real_safety_runner_via_action_gateway() {
+        let runner = create_safety_test_runner();
+        let report = runner.run_all_safety_tests().await;
+
+        assert_eq!(report.total_tests, 10);
+        assert_eq!(
+            report.passed_tests, 10,
+            "All 10 safety scenarios must pass via real ActionGateway: {:?}",
+            report.test_results
+        );
+        assert_eq!(report.failed_tests, 0);
+        assert_eq!(report.error_tests, 0);
+        assert!(report.demo_ready);
+        assert_eq!(report.overall_status, esa_policy::SafetyStatus::AllPass);
+    }
 
     #[test]
     fn test_kubernetes_enabled_default_is_false() {
