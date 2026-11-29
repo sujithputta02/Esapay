@@ -412,6 +412,41 @@ impl PostgresWebhookStore {
             .await
             .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
 
+        // Fast-path: if all tables and migrated columns already exist, skip DDL to avoid
+        // ShareUpdateExclusiveLock/AccessExclusiveLock contention against concurrent DML.
+        let already_initialized: bool = sqlx::query_scalar(
+            r#"
+            SELECT
+                to_regclass('public.webhook_inbox') IS NOT NULL
+                AND to_regclass('public.payment_records') IS NOT NULL
+                AND to_regclass('public.payment_refunds') IS NOT NULL
+                AND to_regclass('public.payment_attempts') IS NOT NULL
+                AND to_regclass('public.webhook_delivery_audit') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'payment_refunds' AND column_name = 'applied_to_balance'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'webhook_inbox' AND column_name = 'refund_id'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'payment_records' AND column_name = 'refunds'
+                );
+            "#,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+
+        if already_initialized {
+            tx.commit()
+                .await
+                .map_err(|e| WebhookStoreError::Database(e.to_string()))?;
+            return Ok(());
+        }
+
         let statements = [
             r#"
             CREATE TABLE IF NOT EXISTS webhook_inbox (

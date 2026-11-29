@@ -633,6 +633,7 @@ pub struct InboxEventSnapshotItem {
     pub refund_id: Option<String>,
     pub status: String,
     pub error_code: Option<String>,
+    pub occurred_at_timestamp: Option<i64>,
     pub received_at_timestamp: i64,
 }
 
@@ -727,6 +728,8 @@ impl AuthoritativeEvidenceSnapshot {
                 refund_id: ev.refund_id.clone(),
                 status: ev.status.as_str().to_lowercase(),
                 error_code: extract_inbox_error_code(&ev.payload),
+                occurred_at_timestamp: extract_provider_event_occurred_at(&ev.payload)
+                    .map(|dt| dt.timestamp()),
                 received_at_timestamp: ev.received_at.timestamp(),
             })
             .collect();
@@ -802,6 +805,15 @@ impl AuthoritativeEvidenceSnapshot {
                 None => h.update([0u8]),
             }
         }
+        fn hash_opt_i64(h: &mut Sha256, v: Option<i64>) {
+            match v {
+                Some(n) => {
+                    h.update([1u8]);
+                    h.update(n.to_le_bytes());
+                }
+                None => h.update([0u8]),
+            }
+        }
 
         let mut hasher = Sha256::new();
         hash_str(&mut hasher, &self.payment_reference);
@@ -842,6 +854,7 @@ impl AuthoritativeEvidenceSnapshot {
             hash_opt_str(&mut hasher, &ev.refund_id);
             hash_str(&mut hasher, &ev.status);
             hash_opt_str(&mut hasher, &ev.error_code);
+            hash_opt_i64(&mut hasher, ev.occurred_at_timestamp);
             hasher.update(ev.received_at_timestamp.to_le_bytes());
         }
 
@@ -1420,7 +1433,7 @@ impl AuthoritativeOutcomeProof {
 
 /// Extracts a trustworthy provider event occurrence timestamp from a stored webhook payload.
 /// Returns `None` if no valid occurrence timestamp is present (fail-closed).
-fn extract_provider_event_occurred_at(payload: &serde_json::Value) -> Option<DateTime<Utc>> {
+pub fn extract_provider_event_occurred_at(payload: &serde_json::Value) -> Option<DateTime<Utc>> {
     let parse_ts = |val: &serde_json::Value| -> Option<DateTime<Utc>> {
         if let Some(secs) = val.as_i64() {
             return DateTime::from_timestamp(secs, 0);

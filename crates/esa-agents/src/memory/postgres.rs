@@ -1,10 +1,10 @@
 use crate::memory::store::PaymentMemoryStore;
 use crate::memory::types::{
-    extract_inbox_error_code, AttemptSnapshotItem, AuthoritativeEvidenceSnapshot,
-    AuthoritativeOutcomeProof, DeliveryAuditSnapshotItem, InboxEventSnapshotItem, MemoryProvenance,
-    MemoryQuery, MemoryRecord, MemoryScope, MemoryType, OutcomeAccuracy, OutcomeEvaluationRecord,
-    PaymentEntitySnapshotItem, RefundSnapshotItem, ResolutionAuditEvent, ResolutionStatus,
-    TrustedResolutionRecord, VerificationStatus,
+    extract_inbox_error_code, extract_provider_event_occurred_at, AttemptSnapshotItem,
+    AuthoritativeEvidenceSnapshot, AuthoritativeOutcomeProof, DeliveryAuditSnapshotItem,
+    InboxEventSnapshotItem, MemoryProvenance, MemoryQuery, MemoryRecord, MemoryScope, MemoryType,
+    OutcomeAccuracy, OutcomeEvaluationRecord, PaymentEntitySnapshotItem, RefundSnapshotItem,
+    ResolutionAuditEvent, ResolutionStatus, TrustedResolutionRecord, VerificationStatus,
 };
 use crate::payment_context::CanonicalPaymentState;
 use crate::provider::{ExecutionScope, InferenceError, InferenceErrorCategory, ProviderKind};
@@ -45,6 +45,42 @@ impl PaymentMemoryStore for PostgresPaymentMemoryStore {
                     format!("Failed to acquire memory schema advisory lock: {}", e),
                 )
             })?;
+
+        let already_initialized: bool = sqlx::query_scalar(
+            r#"
+            SELECT
+                to_regclass('public.esa_memory_records') IS NOT NULL
+                AND to_regclass('public.esa_experience_evaluations') IS NOT NULL
+                AND to_regclass('public.esa_trusted_resolutions') IS NOT NULL
+                AND to_regclass('public.esa_resolution_audit_log') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'esa_memory_records' AND column_name = 'provenance'
+                )
+                AND EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'esa_experience_evaluations' AND column_name = 'supporting_evidence_refs'
+                );
+            "#,
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            InferenceError::new(
+                InferenceErrorCategory::UpstreamError,
+                format!("Failed to check memory schema initialization status: {}", e),
+            )
+        })?;
+
+        if already_initialized {
+            tx.commit().await.map_err(|e| {
+                InferenceError::new(
+                    InferenceErrorCategory::UpstreamError,
+                    format!("Failed to commit memory schema initialization read: {}", e),
+                )
+            })?;
+            return Ok(());
+        }
         let stmts = [
             r#"
             CREATE TABLE IF NOT EXISTS esa_memory_records (
@@ -527,6 +563,20 @@ impl PaymentMemoryStore for PostgresPaymentMemoryStore {
             )
         })?;
 
+        // Acquire canonical payment-scoped advisory transaction lock IMMEDIATELY after beginning
+        // the transaction, before any row locks on evaluations or authoritative evidence tables.
+        esa_state::acquire_payment_evidence_lock(&mut tx, proof.payment_reference())
+            .await
+            .map_err(|e| {
+                InferenceError::new(
+                    InferenceErrorCategory::UpstreamError,
+                    format!(
+                        "Failed to acquire transaction advisory lock for evidence: {}",
+                        e
+                    ),
+                )
+            })?;
+
         let row = sqlx::query(
             r#"
             SELECT evaluation_id, investigation_id, merchant_id, payment_reference, provider,
@@ -575,56 +625,6 @@ impl PaymentMemoryStore for PostgresPaymentMemoryStore {
             ));
         }
 
-        // Re-validate authoritative payment state snapshot if payment_records exists in database
-        let has_payment_table: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'payment_records');",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap_or(false);
-
-        if has_payment_table {
-            let p_row =
-                sqlx::query("SELECT state FROM payment_records WHERE payment_id = $1 FOR SHARE;")
-                    .bind(proof.payment_reference())
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        InferenceError::new(
-                            InferenceErrorCategory::UpstreamError,
-                            format!("Failed to verify payment state snapshot consistency: {}", e),
-                        )
-                    })?;
-
-            if let Some(r) = p_row {
-                let st_str: String = r.get("state");
-                let db_canon = CanonicalPaymentState::from_attempt_state(&st_str);
-                if db_canon != verified_outcome_state {
-                    return Err(InferenceError::new(
-                        InferenceErrorCategory::InvalidResponse,
-                        format!(
-                            "Authoritative payment state diverged to '{}' during verification; failing closed",
-                            st_str
-                        ),
-                    ));
-                }
-            }
-        }
-
-        // Acquire canonical payment-scoped advisory transaction lock on payment evidence boundary
-        // shared with all writers in PostgresWebhookStore.
-        esa_state::acquire_payment_evidence_lock(&mut tx, proof.payment_reference())
-            .await
-            .map_err(|e| {
-                InferenceError::new(
-                    InferenceErrorCategory::UpstreamError,
-                    format!(
-                        "Failed to acquire transaction advisory lock for evidence: {}",
-                        e
-                    ),
-                )
-            })?;
-
         // Idempotent replay handling: if already verified, check outcome match without re-promoting
         if eval.verified_at.is_some() {
             if eval.verified_outcome_state == Some(verified_outcome_state)
@@ -669,7 +669,7 @@ impl PaymentMemoryStore for PostgresPaymentMemoryStore {
         }
 
         // Complete snapshot verification across all authoritative evidence tables (fail closed):
-        // 1. Payment entity record
+        // 1. Payment entity record (required; missing payment_records row must fail closed)
         let p_row = sqlx::query(
             r#"
             SELECT payment_id, state, amount_minor, currency, refunded_amount_minor, updated_at
@@ -689,18 +689,27 @@ impl PaymentMemoryStore for PostgresPaymentMemoryStore {
                     e
                 ),
             )
+        })?
+        .ok_or_else(|| {
+            InferenceError::new(
+                InferenceErrorCategory::InvalidResponse,
+                format!(
+                    "Authoritative payment_records row missing for '{}'; failing closed",
+                    proof.payment_reference()
+                ),
+            )
         })?;
 
-        let db_payment_entity = p_row.map(|r| {
-            let pid: String = r.get("payment_id");
-            let st_raw: String = r.get("state");
+        let db_payment_entity = Some({
+            let pid: String = p_row.get("payment_id");
+            let st_raw: String = p_row.get("state");
             let st = CanonicalPaymentState::from_attempt_state(&st_raw)
                 .as_str()
                 .to_string();
-            let amt: i64 = r.get("amount_minor");
-            let curr: String = r.get("currency");
-            let ref_amt: i64 = r.get("refunded_amount_minor");
-            let up: DateTime<Utc> = r.get("updated_at");
+            let amt: i64 = p_row.get("amount_minor");
+            let curr: String = p_row.get("currency");
+            let ref_amt: i64 = p_row.get("refunded_amount_minor");
+            let up: DateTime<Utc> = p_row.get("updated_at");
             PaymentEntitySnapshotItem {
                 payment_id: pid,
                 state: st,
@@ -800,6 +809,8 @@ impl PaymentMemoryStore for PostgresPaymentMemoryStore {
                 refund_id: rid,
                 status: st_raw.trim().to_lowercase(),
                 error_code: extract_inbox_error_code(&payload),
+                occurred_at_timestamp: extract_provider_event_occurred_at(&payload)
+                    .map(|dt| dt.timestamp()),
                 received_at_timestamp: rec.timestamp(),
             });
         }
@@ -1984,17 +1995,32 @@ mod tests {
         };
         wh_store.record_payment_attempt(&attempt_cap).await.unwrap();
 
-        let entity_cap = esa_core::payment_state::PaymentEntity {
-            payment_id: pay_ref.clone(),
-            state: esa_core::payment_state::PaymentState::Captured,
-            amount_minor: 10000,
-            currency: "INR".to_string(),
-            refunded_amount_minor: 0,
-            events_seen: vec![],
-            refunds: vec![],
-            created_at: now,
-            updated_at: now,
-        };
+        let cap_payload = serde_json::json!({
+            "event": "payment.captured",
+            "payload": { "payment": { "entity": { "id": pay_ref.clone(), "amount": 10000, "currency": "INR", "status": "captured" } } }
+        });
+        let cap_evt_id = format!("evt_pg_cap_{}", &suffix[..8]);
+        wh_store
+            .process_webhook_event(&esa_state::WebhookEventParams {
+                provider: "razorpay",
+                provider_event_id: &cap_evt_id,
+                event_type: esa_core::PaymentEventType::PaymentCaptured,
+                payment_id: &pay_ref,
+                amount_minor: 10000,
+                currency: "INR",
+                refund_id: None,
+                refund_amount_minor: None,
+                refund_status: None,
+                payload: &cap_payload,
+            })
+            .await
+            .unwrap();
+
+        let entity_cap = wh_store
+            .get_payment_record(&pay_ref)
+            .await
+            .unwrap()
+            .expect("payment_records row must exist after payment.captured webhook");
 
         // Update eval's payment_reference to match unique test payment
         let eval_unique = OutcomeEvaluationRecord::new_pending(
@@ -3129,6 +3155,290 @@ mod tests {
                 assert_eq!(v_aud_c.0, 0);
             }
         }
+
+        let _ = mem_store.delete_evaluations_for_merchant(&scope).await;
+    }
+
+    #[tokio::test]
+    async fn test_postgres_missing_payment_record_and_inbox_occurred_at_regressions() {
+        use esa_core::provider::PaymentAttemptRecord;
+        use esa_state::WebhookStore;
+
+        let db_url = match std::env::var("DATABASE_URL") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => return,
+        };
+
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(&db_url)
+            .await
+            .expect("DATABASE_URL was set but connecting to PostgreSQL failed");
+
+        esa_state::PostgresWebhookStore::init_schema(&pool)
+            .await
+            .unwrap();
+        let mem_store = PostgresPaymentMemoryStore::new(pool.clone());
+        mem_store.init_schema().await.unwrap();
+        let wh_store = esa_state::PostgresWebhookStore::new(pool.clone());
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let merchant_id = format!("merch_mpr_{}", &suffix[..8]);
+        let scope = ExecutionScope::MerchantScoped {
+            merchant_id: merchant_id.clone(),
+        };
+        let p_ref = format!("pay_mpr_{}", &suffix[..8]);
+        let tx_id = format!("tx_mpr_{}", &suffix[..8]);
+        let evt_id = format!("evt_mpr_{}", &suffix[..8]);
+        let now = Utc::now();
+
+        // 1. Seed attempt WITHOUT any payment_records row
+        wh_store
+            .record_payment_attempt(&PaymentAttemptRecord {
+                transaction_id: tx_id.clone(),
+                merchant_id: merchant_id.clone(),
+                provider: "razorpay".to_string(),
+                provider_order_id: Some("ord_mpr_1".to_string()),
+                payment_reference: Some(p_ref.clone()),
+                amount_minor: 30000,
+                currency: "INR".to_string(),
+                state: "captured".to_string(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        let eval_missing = mem_store
+            .record_evaluation(
+                OutcomeEvaluationRecord::new_pending(
+                    format!("inv_mpr_miss_{}", &suffix[..8]),
+                    merchant_id.clone(),
+                    p_ref.clone(),
+                    "razorpay".to_string(),
+                    "HEALTHY_COMPLETED".to_string(),
+                    crate::provider::ProviderKind::Ollama,
+                    "deepseek-r1:1.5b".to_string(),
+                    false,
+                    CanonicalPaymentState::Captured,
+                )
+                .with_evidence_refs(vec![format!("attempt:{}", tx_id)]),
+            )
+            .await
+            .unwrap();
+        let res_missing = TrustedResolutionRecord::from_evaluation(&eval_missing);
+        let res_missing = mem_store
+            .record_resolution(
+                res_missing.clone(),
+                ResolutionAuditEvent {
+                    audit_id: format!("raud_mpr_{}", Uuid::new_v4().simple()),
+                    resolution_id: res_missing.resolution_id.clone(),
+                    evaluation_id: eval_missing.evaluation_id.clone(),
+                    merchant_id: merchant_id.clone(),
+                    from_status: None,
+                    to_status: ResolutionStatus::Pending,
+                    actor: "system:payment_intelligence".to_string(),
+                    verification_method: "pending_investigation".to_string(),
+                    reason: "Initial pending resolution".to_string(),
+                    evidence_refs: eval_missing.supporting_evidence_refs.clone(),
+                    evidence_provenance: vec![],
+                    promoted_memory_id: None,
+                    created_at: now,
+                },
+            )
+            .await
+            .unwrap();
+
+        let attempts = wh_store
+            .list_payment_attempts_for_merchant(Some(&merchant_id), 10)
+            .await
+            .unwrap();
+        let proof_without_entity =
+            AuthoritativeOutcomeProof::from_authoritative_records_with_attempts_and_deliveries(
+                &scope,
+                &eval_missing,
+                &attempts,
+                None,
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+
+        // Missing payment_records row must fail closed!
+        let missing_err = mem_store
+            .verify_and_promote_outcome(&scope, proof_without_entity)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            missing_err.category,
+            InferenceErrorCategory::InvalidResponse
+        );
+        assert!(missing_err.message.contains("payment_records row missing"));
+
+        let mem_count_1: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM esa_memory_records WHERE scope = 'merchant' AND merchant_id = $1;",
+        )
+        .bind(&merchant_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(mem_count_1.0, 0);
+        let aud_count_1: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM esa_resolution_audit_log WHERE resolution_id = $1 AND to_status = 'verified';",
+        )
+        .bind(&res_missing.resolution_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(aud_count_1.0, 0);
+
+        // 2. Now create authoritative payment_records + webhook_inbox with occurred_at timestamp
+        let payload = serde_json::json!({
+            "event": "payment.captured",
+            "occurred_at": 1700000000_i64,
+            "payload": { "payment": { "entity": { "id": p_ref.clone(), "amount": 30000, "currency": "INR", "status": "captured" } } }
+        });
+        let params = esa_state::WebhookEventParams {
+            provider: "razorpay",
+            provider_event_id: &evt_id,
+            event_type: esa_core::PaymentEventType::PaymentCaptured,
+            payment_id: &p_ref,
+            amount_minor: 30000,
+            currency: "INR",
+            refund_id: None,
+            refund_amount_minor: None,
+            refund_status: None,
+            payload: &payload,
+        };
+        wh_store.process_webhook_event(&params).await.unwrap();
+        wh_store.process_webhook_event(&params).await.unwrap();
+
+        let eval_ts = mem_store
+            .record_evaluation(
+                OutcomeEvaluationRecord::new_pending(
+                    format!("inv_mpr_ts_{}", &suffix[..8]),
+                    merchant_id.clone(),
+                    p_ref.clone(),
+                    "razorpay".to_string(),
+                    "DUPLICATE_WEBHOOK_SUPPRESSED".to_string(),
+                    crate::provider::ProviderKind::Ollama,
+                    "deepseek-r1:1.5b".to_string(),
+                    false,
+                    CanonicalPaymentState::Captured,
+                )
+                .with_evidence_refs(vec![format!("webhook:{}", evt_id)]),
+            )
+            .await
+            .unwrap();
+        let res_ts = TrustedResolutionRecord::from_evaluation(&eval_ts);
+        let res_ts = mem_store
+            .record_resolution(
+                res_ts.clone(),
+                ResolutionAuditEvent {
+                    audit_id: format!("raud_mpr_ts_{}", Uuid::new_v4().simple()),
+                    resolution_id: res_ts.resolution_id.clone(),
+                    evaluation_id: eval_ts.evaluation_id.clone(),
+                    merchant_id: merchant_id.clone(),
+                    from_status: None,
+                    to_status: ResolutionStatus::Pending,
+                    actor: "system:payment_intelligence".to_string(),
+                    verification_method: "pending_investigation".to_string(),
+                    reason: "Initial pending resolution".to_string(),
+                    evidence_refs: eval_ts.supporting_evidence_refs.clone(),
+                    evidence_provenance: vec![],
+                    promoted_memory_id: None,
+                    created_at: now,
+                },
+            )
+            .await
+            .unwrap();
+
+        let entity = wh_store.get_payment_record(&p_ref).await.unwrap();
+        let inboxes = wh_store
+            .list_inbox_events_for_payment(&p_ref, 10)
+            .await
+            .unwrap();
+        let audits = wh_store
+            .list_webhook_delivery_audits_for_payment(&merchant_id, &p_ref, 10)
+            .await
+            .unwrap();
+        let refunds = wh_store
+            .list_refunds_for_payment("razorpay", &p_ref)
+            .await
+            .unwrap();
+
+        let proof_ts =
+            AuthoritativeOutcomeProof::from_authoritative_records_with_attempts_and_deliveries(
+                &scope,
+                &eval_ts,
+                &attempts,
+                entity.as_ref(),
+                &inboxes,
+                &audits,
+                &refunds,
+            )
+            .unwrap();
+        assert_eq!(
+            proof_ts.evidence_snapshot().inbox_events[0].occurred_at_timestamp,
+            Some(1700000000_i64)
+        );
+
+        // Mutate occurred_at in webhook_inbox payload -> stale proof must be rejected!
+        let mutated_payload = serde_json::json!({
+            "event": "payment.captured",
+            "occurred_at": 1700009999_i64,
+            "payload": { "payment": { "entity": { "id": p_ref.clone(), "amount": 30000, "currency": "INR", "status": "captured" } } }
+        });
+        sqlx::query(
+            "UPDATE webhook_inbox SET payload = $1 WHERE provider = 'razorpay' AND provider_event_id = $2;",
+        )
+        .bind(&mutated_payload)
+        .bind(&evt_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let ts_err = mem_store
+            .verify_and_promote_outcome(&scope, proof_ts.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(ts_err.category, InferenceErrorCategory::InvalidResponse);
+        assert!(ts_err.message.contains("diverged"));
+
+        let mem_count_2: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM esa_memory_records WHERE scope = 'merchant' AND merchant_id = $1;",
+        )
+        .bind(&merchant_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(mem_count_2.0, 0);
+        let aud_count_2: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM esa_resolution_audit_log WHERE resolution_id = $1 AND to_status = 'verified';",
+        )
+        .bind(&res_ts.resolution_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(aud_count_2.0, 0);
+
+        // Restore original occurred_at -> verification succeeds and promotes 1 episodic memory
+        sqlx::query(
+            "UPDATE webhook_inbox SET payload = $1 WHERE provider = 'razorpay' AND provider_event_id = $2;",
+        )
+        .bind(&payload)
+        .bind(&evt_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (verified_eval, promoted_mem) = mem_store
+            .verify_and_promote_outcome(&scope, proof_ts)
+            .await
+            .expect("Restored occurred_at snapshot must verify cleanly");
+        assert!(verified_eval.promoted_memory_id.is_some());
+        assert!(promoted_mem.is_some());
 
         let _ = mem_store.delete_evaluations_for_merchant(&scope).await;
     }
