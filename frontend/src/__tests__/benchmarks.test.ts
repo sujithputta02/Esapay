@@ -1,3 +1,4 @@
+import './env.d.ts';
 import { describe, it, expect, mock } from 'bun:test';
 import { ApiClient } from '../lib/api';
 import {
