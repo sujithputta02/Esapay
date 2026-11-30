@@ -65,13 +65,20 @@ export function formatTimestamp(ts: string | null | undefined): string {
 
 export function buildBenchmarkExportPayload(
   selectedDetail: BenchmarkRunDetail | null,
-  latestComparison: Record<string, any> | null,
+  isPersisted: boolean,
 ): string | null {
-  if (selectedDetail) {
-    return JSON.stringify(selectedDetail, null, 2);
+  if (!isPersisted || !selectedDetail) {
+    return null;
   }
-  if (latestComparison) {
-    return JSON.stringify(latestComparison, null, 2);
-  }
-  return null;
+  return JSON.stringify(selectedDetail, null, 2);
+}
+
+export function formatAblationVariantStatus(variant: {
+  status?: string;
+  sample_count?: number;
+  failure_reason?: string | null;
+}): string {
+  const status = variant.status || 'unknown';
+  const n = typeof variant.sample_count === 'number' ? variant.sample_count : 0;
+  return `${status.toUpperCase()} (n=${n})`;
 }

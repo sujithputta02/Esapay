@@ -126,8 +126,26 @@ async fn main() -> anyhow::Result<()> {
             ablations.variants.len()
         );
         for v in &ablations.variants {
-            println!("  - {:25} | P95: {:5.1}ms | Recov: {:5.1}ms | Unsafe: {} | StaleRej: {} | Effect: {:.0}%",
-                v.variant, v.avg_p95_ms, v.avg_recovery_ms, v.unsafe_mutations, v.stale_rejections, v.effect_detection_rate * 100.0);
+            let p95 = v
+                .avg_p95_ms
+                .map(|x| format!("{:5.1}ms", x))
+                .unwrap_or_else(|| "  N/A  ".to_string());
+            let rec = v
+                .avg_recovery_ms
+                .map(|x| format!("{:5.1}ms", x))
+                .unwrap_or_else(|| "  N/A  ".to_string());
+            let unsafe_s = v
+                .unsafe_mutations
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "N/A".to_string());
+            let stale_s = v
+                .stale_rejections
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "N/A".to_string());
+            println!(
+                "  - {:25} [{}] (n={}) | P95: {} | Recov: {} | Unsafe: {} | StaleRej: {}",
+                v.variant, v.status, v.sample_count, p95, rec, unsafe_s, stale_s
+            );
         }
         return Ok(());
     }

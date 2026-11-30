@@ -8,34 +8,27 @@
 
 ## 1. Gap-to-Fix Summary
 
-| Phase 4 Blocker | Resolution | Implementation Files |
+| Phase 4 Blocker / Review Finding | Resolution | Implementation Files |
 | :--- | :--- | :--- |
-| Hardcoded KPIs & JSON export in `BenchmarksView` | Replaced all static numbers and fabricated exports with live `ApiClient` queries (`/api/v1/benchmark/latest`, `/api/v1/benchmark/runs`, `/api/v1/benchmark/ablations`, `/api/v1/safety/latest`) plus loading/empty/error states and `"Unavailable"` labels. | `frontend/src/pages/BenchmarksView.tsx`, `frontend/src/lib/api.ts`, `frontend/src/lib/benchmarks.ts` |
-| Static Python ablation list in `esa_rbench/runner.py` | Replaced hardcoded 7-dict list with `AblatedB2Controller` + real `run_single_rollout()` episodes across equivalent scenarios/seeds, explicit failure tracking, mean/std/p95 dispersion, and hidden-seed redaction. | `arc_reasoner/esa_rbench/runner.py` |
+| Hardcoded KPIs & JSON export in `BenchmarksView` | Replaced all static numbers and fabricated exports with live `ApiClient` queries (`/api/v1/benchmark/latest`, `/api/v1/benchmark/runs`, `/api/v1/benchmark/ablations`, `/api/v1/safety/latest`), explicit loading/empty/error states, `"Unavailable"` labels, and `persisted: false` export gating. | `frontend/src/pages/BenchmarksView.tsx`, `frontend/src/lib/api.ts`, `frontend/src/lib/benchmarks.ts` |
+| Modeled offsets in Rust `run_ablation_study()` | Removed all fixed-offset synthetic metrics (`+ 15.0`, `+ 42.0`, `+ 28.0`, `+ 35.0`). Executed genuine multi-seed (`DEFAULT_SEEDS`, 5 seeds) rollouts for `B1_adaptive`, `ESA_no_agents`, and `Full_ESA` with computed mean, std, and p95. Marked unimplemented component-level toggles (`ESA_single_agent`, `ESA_no_versioning`, `ESA_no_effect_verification`, `ESA_no_rollback`) explicitly as `not_implemented` (`sample_count: 0`, `avg_p95_ms: None`). | `crates/esa-api/src/benchmark_harness.rs`, `crates/esa-api/src/bin/esa-benchmark.rs`, `crates/esa-api/src/main.rs` |
+| Static Python ablation list & discarded CLI output | Replaced static 7-dict list with `AblatedB2Controller` + real `run_single_rollout()` episodes, explicit failure tracking, mean/std/p95 dispersion, and CLI JSON export (`benchmarks/processed/esa_rbench_ablations.json`). | `arc_reasoner/esa_rbench/runner.py` |
 | Volatile in-memory `last_benchmark` / `last_ablation` | Added `PostgresBenchmarkStore` with versioned tables (`esa_benchmark_schema_migrations`, `esa_benchmark_runs`, `esa_benchmark_episodes`, `esa_benchmark_ablations`), transactional finalization, pagination, and fail-closed DB persistence. | `crates/esa-api/src/benchmark_store.rs`, `crates/esa-api/src/main.rs` |
+| Hidden-seed leakage risk in `raw_payload` | Added centralized recursive `redact_hidden_seeds()` scrubbing `raw_payload`, `episodes[].metrics_json`, `ablations[].metrics_json`, `public_seeds`, `controller_config`, `aggregate_metrics`, and `failure_reason`. | `crates/esa-api/src/benchmark_store.rs` |
+| `pkg-<version>` masquerading as Git SHA | Added `crates/esa-api/build.rs` to embed `GIT_COMMIT_SHA` from `git rev-parse HEAD` at build time; `BenchmarkMetadata::from_git_sha` sets `git_commit_sha = "unknown"` and `reproducibility_status = "partial"` if unavailable, keeping `repo_version` separate. | `crates/esa-api/build.rs`, `crates/esa-api/src/benchmark_store.rs` |
 | Missing `SafetyTestRunner` execution surface | Implemented **Option B (Protected Admin Endpoint)**: `POST /api/v1/safety/run` and `GET /api/v1/safety/latest` requiring `caller.is_admin()`, concurrency lock (`benchmark_running`), 30s timeout, `AuditStore` logging, and PostgreSQL persistence. | `crates/esa-api/src/main.rs` |
 
 ---
 
-## 2. Persistence & Reproducibility Schema
+## 2. Python vs. Rust Ablation Suites (Distinction)
 
-- **`esa_benchmark_runs`**: Stores `run_id`, `run_kind` (`comparison` | `harness` | `ablation` | `safety`), `status` (`queued` | `running` | `completed` | `partial` | `failed` | `cancelled`), `scenario`, `suite_name`, `suite_version`, `git_commit_sha`, `repo_version`, `seed_classification`, `seeds_json` (public seeds only), `controller_config`, `model_provider`, `model_revision`, `planned_episodes`, `completed_episodes`, `failed_episodes`, `reproducibility_status`, `aggregate_metrics`, `raw_payload`, `failure_reason`, `initiated_by`, `started_at`, `completed_at`.
-- **`esa_benchmark_episodes`**: Stores per-episode `scenario`, `controller`, `seed`, `is_hidden_seed`, `status`, `metrics_json`, `failure_reason`. API responses redact `seed` (`None`) whenever `is_hidden_seed == true`.
-- **`esa_benchmark_ablations`**: Stores per-variant `variant`, `description`, `status`, `sample_count`, `metrics_json`, `failure_reason`.
-
----
-
-## 3. SafetyTestRunner Execution Decision (Option B)
-
-We chose **Option B (Protected Admin Endpoint)** over CI-only execution because ESAPay already provides `api_keys::authenticate_caller`, `caller.is_admin()`, `benchmark_running` `AtomicBool`, and `AuditStore`:
-- `POST /api/v1/safety/run` rejects unauthenticated (`401`) and non-admin merchant callers (`403`).
-- Concurrent runs return `409 Conflict`; execution is bounded by a 30-second timeout.
-- Every run appends an `AuditRecord` (`SAFETY_VERIFICATION_RUN`) to `AuditStore` and persists the report to `esa_benchmark_runs` (`run_kind = 'safety'`).
-- `SafetyTestRunner` executes exclusively against isolated in-memory `StateFabric` / `ActionGateway` instances and never touches payment ledger tables or live PSP adapters.
+- **Rust API Ablation Suite (`POST /api/v1/benchmark/ablations` -> `benchmark_harness::run_ablation_study`):** Consumed by the dashboard (`BenchmarksView.tsx`). Executes multi-seed (5 public seeds) controller evaluations on `BENCH-02` against `StateFabric` + `EsaOrchestrator` for `B1_adaptive`, `ESA_no_agents`, and `Full_ESA`, while explicitly marking unimplemented component toggles as `not_implemented`.
+- **Python ESA-RBench Ablation Suite (`python3 -m arc_reasoner.esa_rbench.runner --ablations`):** Runs simulated component-level ablations (`Full_ESA`, `ESA_no_Hysteresis`, `ESA_no_ProbeCheck`, `ESA_no_Cap`, `ESA_no_OCC`, `ESA_no_SafetyGate`, `NeuroSymbolic_Only`, `B0_StaticRules`) across L1–L8 scenarios in `PaymentEnvironment` and exports to `benchmarks/processed/esa_rbench_ablations.json`. The dashboard does not claim to display Python-computed ablations.
 
 ---
 
-## 4. Known Limitations
+## 3. Persistence, Reproducibility & Audit Limitations
 
-- In unit-test configurations where PostgreSQL is not configured (`benchmark_store: None`), `GET /api/v1/benchmark/runs` returns an empty list and `POST /api/v1/benchmark/run` falls back to `last_benchmark` for non-DB test compatibility; in any PostgreSQL-configured deployment, all benchmark reads and writes are strictly PostgreSQL-backed and fail closed on DB errors.
-- `run_benchmark_harness` continues to write optional local files under `benchmarks/` in addition to PostgreSQL persistence.
+- **PostgreSQL Durability:** `esa_benchmark_runs`, `esa_benchmark_episodes`, and `esa_benchmark_ablations` are durable in PostgreSQL. When `benchmark_store` is configured, `create_run` and `finalize_run` fail closed on DB errors.
+- **In-Memory Fallback Limitation:** In non-PostgreSQL unit-test configurations (`benchmark_store: None`), `GET /api/v1/benchmark/latest`, `GET /api/v1/benchmark/ablations`, and `GET /api/v1/safety/latest` explicitly return `"persisted": false`, and `BenchmarksView.tsx` disables persisted-run JSON export.
+- **AuditStore Durability Limitation:** `POST /api/v1/safety/run` persists the full `SafetyTestRunner` report durably in `esa_benchmark_runs` (`run_kind = 'safety'`), but the hash-chained `AuditRecord` appended to `crates/esa-core/src/audit.rs` (`AuditStore`) remains in-memory (`"audit_durable": false` in the API response) until Phase 5.2c adds durable PostgreSQL audit-chain persistence.

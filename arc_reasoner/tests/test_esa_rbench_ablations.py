@@ -1,3 +1,4 @@
+import json
 from arc_reasoner.esa_rbench import runner
 from arc_reasoner.esa_rbench.scenarios import PUBLIC_SEEDS, SEALED_HIDDEN_SEEDS
 
@@ -58,3 +59,17 @@ def test_failed_rollout_is_recorded_explicitly(monkeypatch):
     assert b0["sample_count"] == 0
     assert b0["avg_time_above_sla_s"] is None
     assert len(b0["failures"]) == b0["planned_episodes"]
+
+
+def test_ablation_json_export_contains_provenance_and_no_hidden_seeds(tmp_path):
+    out_file = tmp_path / "esa_rbench_ablations.json"
+    res = runner.run_ablations(quick=True, include_hidden=True, output_path=str(out_file))
+    assert out_file.exists()
+    raw_text = out_file.read_text()
+    for hs in SEALED_HIDDEN_SEEDS:
+        assert str(hs) not in raw_text
+    parsed = json.loads(raw_text)
+    assert parsed["run_id"] == res["run_id"]
+    assert parsed["git_commit_sha"]
+    assert len(parsed["raw_episodes"]) == parsed["planned_episodes"]
+

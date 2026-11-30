@@ -3,6 +3,7 @@ import { describe, it, expect, mock } from 'bun:test';
 import { ApiClient } from '../lib/api';
 import {
   buildBenchmarkExportPayload,
+  formatAblationVariantStatus,
   formatMetricCount,
   formatMetricMs,
   type BenchmarkRunDetail,
@@ -48,8 +49,9 @@ describe('Phase 5.2a Benchmark Integrity & Live API Integration', () => {
     expect(formatMetricCount(10)).toBe('10');
   });
 
-  it('exports the exact selected persisted run payload and returns null when empty', () => {
-    expect(buildBenchmarkExportPayload(null, null)).toBeNull();
+  it('disables export for non-persisted results and exports exact selected persisted run without hidden seeds', () => {
+    expect(buildBenchmarkExportPayload(null, true)).toBeNull();
+    expect(buildBenchmarkExportPayload(null, false)).toBeNull();
 
     const detail: BenchmarkRunDetail = {
       run: {
@@ -77,15 +79,39 @@ describe('Phase 5.2a Benchmark Integrity & Live API Integration', () => {
         completed_at: '2026-11-30T00:00:02Z',
       },
       raw_payload: { esa_p95_ms: 141.2 },
-      episodes: [],
+      episodes: [
+        {
+          episode_id: 'ep-1',
+          scenario: 'L7',
+          controller: 'B2_esa',
+          seed: null,
+          is_hidden_seed: true,
+          status: 'completed',
+          metrics_json: { p95_ms: 141.2 },
+          failure_reason: null,
+          created_at: '2026-11-30T00:00:02Z',
+        },
+      ],
       ablations: [],
     };
 
-    const exported = buildBenchmarkExportPayload(detail, null);
+    // Non-persisted results must never be exported as persisted runs
+    expect(buildBenchmarkExportPayload(detail, false)).toBeNull();
+
+    const exported = buildBenchmarkExportPayload(detail, true);
     expect(exported).not.toBeNull();
+    expect(exported!).not.toContain('991011');
     const parsed = JSON.parse(exported!);
     expect(parsed.run.run_id).toBe('run-uuid-123');
     expect(parsed.run.git_commit_sha).toBe('bb30d2b');
+    expect(parsed.episodes[0].seed).toBeNull();
+  });
+
+  it('formats ablation variant status with explicit sample count and never labels not_implemented as completed', () => {
+    expect(formatAblationVariantStatus({ status: 'completed', sample_count: 5 })).toBe('COMPLETED (n=5)');
+    expect(formatAblationVariantStatus({ status: 'not_implemented', sample_count: 0 })).toBe(
+      'NOT_IMPLEMENTED (n=0)',
+    );
   });
 
   it('BenchmarksView contains no legacy hardcoded placeholder KPI numbers', async () => {

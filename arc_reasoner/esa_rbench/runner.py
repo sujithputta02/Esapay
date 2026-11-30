@@ -387,7 +387,11 @@ class AblatedB2Controller(B2FullESAController):
         }
 
 
-def run_ablations(quick: bool = False, include_hidden: bool = False) -> Dict[str, Any]:
+def run_ablations(
+    quick: bool = False,
+    include_hidden: bool = False,
+    output_path: Optional[str] = None,
+) -> Dict[str, Any]:
     """Executes real computed ablation rollouts across equivalent scenario conditions."""
     print(f"\n{BOLD}================================================================================{RESET}")
     print(f"{BOLD}                 ESA-RBENCH SYSTEMATIC COMPONENT ABLATIONS                      {RESET}")
@@ -510,7 +514,7 @@ def run_ablations(quick: bool = False, include_hidden: bool = False) -> Dict[str
         print(f"{a['name']:<22} | {a['sample_count']:>7} | {d_sla} | {d_p95} | {u_col}{a['unsafe']:>14}{RESET}")
     print(f"{BOLD}================================================================================{RESET}\n")
 
-    return {
+    payload = {
         "run_id": run_id,
         "suite_name": "ESA-RBench-Ablations",
         "suite_version": "1.1.0-computed",
@@ -527,15 +531,32 @@ def run_ablations(quick: bool = False, include_hidden: bool = False) -> Dict[str
         "raw_episodes": raw_episodes,
     }
 
+    if output_path:
+        out_dir = os.path.dirname(os.path.abspath(output_path))
+        os.makedirs(out_dir, exist_ok=True)
+        with open(output_path, "w") as f:
+            json.dump(payload, f, indent=2)
+        print(f"📁 Computed ablation results exported to: {CYAN}{output_path}{RESET}\n")
+
+    return payload
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="ESA-RBench Runner")
     parser.add_argument("--smoke", action="store_true", help="Fast smoke run with single seeds")
     parser.add_argument("--locked", action="store_true", help="Run locked evaluation across all 10 hidden and 5 public seeds")
     parser.add_argument("--ablations", action="store_true", help="Run ablation experiments")
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=os.path.join(
+            os.path.dirname(__file__), "..", "..", "benchmarks", "processed", "esa_rbench_ablations.json"
+        ),
+        help="Output JSON path for --ablations",
+    )
     args = parser.parse_args()
 
     if args.ablations:
-        run_ablations(quick=args.smoke)
+        run_ablations(quick=args.smoke, output_path=args.output)
     else:
         run_benchmark_suite(quick=args.smoke, locked=args.locked)

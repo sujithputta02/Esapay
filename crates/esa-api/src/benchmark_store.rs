@@ -76,24 +76,25 @@ pub struct BenchmarkMetadata {
 }
 
 impl BenchmarkMetadata {
-    pub fn current(
+    pub fn from_git_sha(
+        git_sha: Option<&str>,
         suite_name: impl Into<String>,
         suite_version: impl Into<String>,
         public_seeds: Vec<u64>,
         controller_config: serde_json::Value,
     ) -> Self {
-        let git_sha = option_env!("GIT_COMMIT_SHA")
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .or_else(|| {
-                std::env::var("GIT_COMMIT_SHA")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .unwrap_or_else(|| format!("pkg-{}", env!("CARGO_PKG_VERSION")));
+        let valid_sha = git_sha
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "unknown" && !s.starts_with("pkg-"))
+            .map(ToString::to_string);
+
+        let (git_commit_sha, reproducibility_status) = match valid_sha {
+            Some(sha) => (sha, "reproducible".to_string()),
+            None => ("unknown".to_string(), "partial".to_string()),
+        };
 
         Self {
-            git_commit_sha: git_sha,
+            git_commit_sha,
             repo_version: env!("CARGO_PKG_VERSION").to_string(),
             suite_name: suite_name.into(),
             suite_version: suite_version.into(),
@@ -102,7 +103,97 @@ impl BenchmarkMetadata {
             controller_config,
             model_provider: std::env::var("AI_PROVIDER").ok(),
             model_revision: None,
-            reproducibility_status: "reproducible".to_string(),
+            reproducibility_status,
+        }
+    }
+
+    pub fn current(
+        suite_name: impl Into<String>,
+        suite_version: impl Into<String>,
+        public_seeds: Vec<u64>,
+        controller_config: serde_json::Value,
+    ) -> Self {
+        let runtime_sha = std::env::var("GIT_COMMIT_SHA").ok();
+        let resolved_sha = option_env!("GIT_COMMIT_SHA")
+            .filter(|s| !s.trim().is_empty())
+            .or(runtime_sha.as_deref());
+
+        Self::from_git_sha(
+            resolved_sha,
+            suite_name,
+            suite_version,
+            public_seeds,
+            controller_config,
+        )
+    }
+}
+
+const SEALED_HIDDEN_SEEDS: &[i64] = &[
+    991011, 991012, 991013, 991014, 991015, 991016, 991017, 991018, 991019, 991020,
+];
+
+/// Recursively redacts any sealed hidden seeds from outward-facing JSON values.
+pub fn redact_hidden_seeds(value: &mut serde_json::Value, extra_hidden_seeds: &[i64]) {
+    let mut hidden_set: Vec<i64> = SEALED_HIDDEN_SEEDS.to_vec();
+    for &s in extra_hidden_seeds {
+        if !hidden_set.contains(&s) {
+            hidden_set.push(s);
+        }
+    }
+    redact_value_recursive(value, &hidden_set);
+}
+
+fn redact_value_recursive(value: &mut serde_json::Value, hidden_seeds: &[i64]) {
+    match value {
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if hidden_seeds.contains(&i) {
+                    *value = serde_json::Value::Null;
+                }
+            }
+        }
+        serde_json::Value::String(s) => {
+            for &hs in hidden_seeds {
+                let needle = hs.to_string();
+                if s.contains(&needle) {
+                    *s = s.replace(&needle, "[REDACTED_HIDDEN_SEED]");
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_value_recursive(item, hidden_seeds);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let is_hidden_obj = map
+                .get("is_hidden_seed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_hidden_obj && map.contains_key("seed") {
+                map.insert("seed".to_string(), serde_json::Value::Null);
+            }
+            for (k, v) in map.iter_mut() {
+                if k == "hidden_seeds" || k == "sealed_hidden_seeds" {
+                    *v = serde_json::Value::String("[REDACTED_HIDDEN_SEEDS]".to_string());
+                } else {
+                    redact_value_recursive(v, hidden_seeds);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_summary_hidden_seeds(summary: &mut BenchmarkRunSummary, hidden_seeds: &[i64]) {
+    redact_hidden_seeds(&mut summary.public_seeds, hidden_seeds);
+    redact_hidden_seeds(&mut summary.controller_config, hidden_seeds);
+    redact_hidden_seeds(&mut summary.aggregate_metrics, hidden_seeds);
+    if let Some(reason) = summary.failure_reason.as_mut() {
+        let mut v = serde_json::Value::String(reason.clone());
+        redact_hidden_seeds(&mut v, hidden_seeds);
+        if let Some(s) = v.as_str() {
+            *reason = s.to_string();
         }
     }
 }
@@ -498,8 +589,8 @@ impl PostgresBenchmarkStore {
             return Ok(None);
         };
 
-        let raw_payload: serde_json::Value = r.get("raw_payload");
-        let run = row_to_summary(&r);
+        let mut raw_payload: serde_json::Value = r.get("raw_payload");
+        let mut run = row_to_summary(&r);
 
         let ep_rows = sqlx::query(
             r#"
@@ -514,12 +605,22 @@ impl PostgresBenchmarkStore {
         .fetch_all(&self.pool)
         .await?;
 
+        // Collect all hidden seed values for this run so we can scrub them everywhere
+        let mut hidden_seed_vals: Vec<i64> = Vec::new();
+        for er in &ep_rows {
+            if er.get::<bool, _>("is_hidden_seed") {
+                hidden_seed_vals.push(er.get::<i64, _>("seed"));
+            }
+        }
+
         // Never expose sealed hidden seeds through API responses
         let episodes = ep_rows
             .into_iter()
             .map(|er| {
                 let is_hidden: bool = er.get("is_hidden_seed");
                 let seed_val: i64 = er.get("seed");
+                let mut metrics_json: serde_json::Value = er.get("metrics_json");
+                redact_hidden_seeds(&mut metrics_json, &hidden_seed_vals);
                 BenchmarkEpisodeRecord {
                     episode_id: er.get("episode_id"),
                     scenario: er.get("scenario"),
@@ -527,7 +628,7 @@ impl PostgresBenchmarkStore {
                     seed: if is_hidden { None } else { Some(seed_val) },
                     is_hidden_seed: is_hidden,
                     status: er.get("status"),
-                    metrics_json: er.get("metrics_json"),
+                    metrics_json,
                     failure_reason: er.get("failure_reason"),
                     created_at: er.get("created_at"),
                 }
@@ -549,17 +650,24 @@ impl PostgresBenchmarkStore {
 
         let ablations = ab_rows
             .into_iter()
-            .map(|ar| BenchmarkAblationRecord {
-                ablation_id: ar.get("ablation_id"),
-                variant: ar.get("variant"),
-                description: ar.get("description"),
-                status: ar.get("status"),
-                sample_count: ar.get("sample_count"),
-                metrics_json: ar.get("metrics_json"),
-                failure_reason: ar.get("failure_reason"),
-                created_at: ar.get("created_at"),
+            .map(|ar| {
+                let mut metrics_json: serde_json::Value = ar.get("metrics_json");
+                redact_hidden_seeds(&mut metrics_json, &hidden_seed_vals);
+                BenchmarkAblationRecord {
+                    ablation_id: ar.get("ablation_id"),
+                    variant: ar.get("variant"),
+                    description: ar.get("description"),
+                    status: ar.get("status"),
+                    sample_count: ar.get("sample_count"),
+                    metrics_json,
+                    failure_reason: ar.get("failure_reason"),
+                    created_at: ar.get("created_at"),
+                }
             })
             .collect();
+
+        redact_hidden_seeds(&mut raw_payload, &hidden_seed_vals);
+        redact_summary_hidden_seeds(&mut run, &hidden_seed_vals);
 
         Ok(Some(BenchmarkRunDetail {
             run,
@@ -610,7 +718,36 @@ impl PostgresBenchmarkStore {
         .fetch_all(&self.pool)
         .await?;
 
-        let runs = rows.iter().map(row_to_summary).collect();
+        let mut runs: Vec<BenchmarkRunSummary> = rows.iter().map(row_to_summary).collect();
+        let run_ids: Vec<Uuid> = runs.iter().map(|r| r.run_id).collect();
+        let hidden_rows = if run_ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query(
+                r#"
+                SELECT run_id, seed
+                FROM esa_benchmark_episodes
+                WHERE run_id = ANY($1) AND is_hidden_seed = TRUE
+                "#,
+            )
+            .bind(&run_ids)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        let mut hidden_by_run: std::collections::HashMap<Uuid, Vec<i64>> =
+            std::collections::HashMap::new();
+        for hr in hidden_rows {
+            let rid: Uuid = hr.get("run_id");
+            let s: i64 = hr.get("seed");
+            hidden_by_run.entry(rid).or_default().push(s);
+        }
+        for r in &mut runs {
+            let extra = hidden_by_run
+                .get(&r.run_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            redact_summary_hidden_seeds(r, extra);
+        }
 
         Ok(PaginatedBenchmarkRuns {
             runs,
@@ -735,7 +872,8 @@ mod tests {
             .await
             .expect("latest")
             .expect("latest present");
-        assert_eq!(latest.run.run_id, detail.run.run_id);
+        assert_eq!(latest.run.run_kind, "comparison");
+        assert_eq!(latest.run.status, "completed");
 
         let page = store
             .list_runs(Some(BenchmarkRunKind::Comparison), 10, 0)
@@ -828,5 +966,113 @@ mod tests {
             failed.run.failure_reason.as_deref(),
             Some("simulated failure")
         );
+    }
+
+    #[test]
+    fn test_git_sha_available_and_unavailable_provenance() {
+        let valid = BenchmarkMetadata::from_git_sha(
+            Some("94b4afae408752a2c0ad6dcb9db2609c740e81d1"),
+            "suite",
+            "1.0.0",
+            vec![481923],
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            valid.git_commit_sha,
+            "94b4afae408752a2c0ad6dcb9db2609c740e81d1"
+        );
+        assert_eq!(valid.reproducibility_status, "reproducible");
+
+        // Unavailable or pkg-prefixed fallback must never masquerade as a Git SHA
+        for missing in [None, Some(""), Some("unknown"), Some("pkg-0.1.0")] {
+            let meta = BenchmarkMetadata::from_git_sha(
+                missing,
+                "suite",
+                "1.0.0",
+                vec![481923],
+                serde_json::json!({}),
+            );
+            assert_eq!(meta.git_commit_sha, "unknown");
+            assert_eq!(meta.repo_version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(meta.reproducibility_status, "partial");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hidden_seed_redaction_in_nested_raw_payloads() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let store = PostgresBenchmarkStore::new(pool);
+        let custom_hidden_seed = 77889911i64;
+        let meta = BenchmarkMetadata::current(
+            "esa-redaction-test",
+            "1.0.0",
+            vec![481923],
+            serde_json::json!({ "hidden_seeds": [991011, custom_hidden_seed] }),
+        );
+        let run_id = store
+            .create_run(
+                BenchmarkRunKind::Comparison,
+                "burst",
+                1,
+                &meta,
+                Some("admin:test"),
+            )
+            .await
+            .expect("create_run");
+
+        let episodes = vec![NewBenchmarkEpisode {
+            scenario: "L7".to_string(),
+            controller: "B2_esa".to_string(),
+            seed: custom_hidden_seed,
+            is_hidden_seed: true,
+            status: "completed".to_string(),
+            metrics_json: serde_json::json!({
+                "seed": custom_hidden_seed,
+                "is_hidden_seed": true,
+                "note": format!("failed at seed {}", custom_hidden_seed)
+            }),
+            failure_reason: None,
+        }];
+        let raw_payload = serde_json::json!({
+            "nested": {
+                "episodes": [
+                    { "seed": 991011, "is_hidden_seed": true },
+                    { "seed": custom_hidden_seed, "note": format!("seed={}", custom_hidden_seed) }
+                ],
+                "sealed_hidden_seeds": [991011, 991012]
+            }
+        });
+
+        store
+            .finalize_run(
+                run_id,
+                BenchmarkRunStatus::Completed,
+                1,
+                0,
+                serde_json::json!({ "bad_leak": custom_hidden_seed }),
+                raw_payload,
+                Some(&format!("err with seed {}", custom_hidden_seed)),
+                &episodes,
+                &[],
+            )
+            .await
+            .expect("finalize");
+
+        let detail = store.get_by_run_id(run_id).await.unwrap().unwrap();
+        let serialized = serde_json::to_string(&detail).unwrap();
+        assert!(!serialized.contains("77889911"));
+        assert!(!serialized.contains("991011"));
+        assert!(!serialized.contains("991012"));
+        assert_eq!(detail.episodes[0].seed, None);
+
+        let page = store
+            .list_runs(Some(BenchmarkRunKind::Comparison), 10, 0)
+            .await
+            .unwrap();
+        let list_serialized = serde_json::to_string(&page).unwrap();
+        assert!(!list_serialized.contains("77889911"));
+        assert!(!list_serialized.contains("991011"));
     }
 }

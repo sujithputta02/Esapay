@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/Button';
 import { apiClient } from '@/lib/api';
 import {
   buildBenchmarkExportPayload,
+  formatAblationVariantStatus,
   formatMetricCount,
   formatMetricMs,
   formatTimestamp,
@@ -33,6 +34,7 @@ export function BenchmarksView() {
 
   const [latestRun, setLatestRun] = useState<BenchmarkRunSummary | null>(null);
   const [latestComparison, setLatestComparison] = useState<Record<string, any> | null>(null);
+  const [isPersisted, setIsPersisted] = useState<boolean>(false);
   const [runs, setRuns] = useState<BenchmarkRunSummary[]>([]);
   const [selectedDetail, setSelectedDetail] = useState<BenchmarkRunDetail | null>(null);
   const [ablationData, setAblationData] = useState<any>(null);
@@ -51,6 +53,7 @@ export function BenchmarksView() {
 
       setLatestRun(latestRes?.run ?? null);
       setLatestComparison(latestRes?.comparison ?? null);
+      setIsPersisted(latestRes?.persisted === true);
       setRuns(Array.isArray(runsRes?.runs) ? runsRes.runs : []);
       setAblationData(ablationRes ?? null);
       setSafetyData(safetyRes ?? null);
@@ -102,7 +105,7 @@ export function BenchmarksView() {
   };
 
   const handleExportJson = () => {
-    const payload = buildBenchmarkExportPayload(selectedDetail, latestComparison);
+    const payload = buildBenchmarkExportPayload(selectedDetail, isPersisted);
     if (!payload) return;
     const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(payload);
     const downloadAnchor = document.createElement('a');
@@ -126,7 +129,7 @@ export function BenchmarksView() {
   const esaStabMs = activeComparison?.esa_assisted?.stabilization_latency_ms;
   const esaQueueDrain = activeComparison?.esa_assisted?.queue_drain;
   const safetyReport = safetyData?.report;
-  const exportPayload = buildBenchmarkExportPayload(selectedDetail, latestComparison);
+  const exportPayload = buildBenchmarkExportPayload(selectedDetail, isPersisted);
 
   return (
     <div className="space-y-6 pb-12 animate-in fade-in duration-300">
@@ -192,6 +195,16 @@ export function BenchmarksView() {
       {loading && (
         <Card className="p-6 text-sm text-muted-foreground font-mono">
           Loading persisted benchmark runs, ablations, and safety reports from backend...
+        </Card>
+      )}
+
+      {/* Non-Persisted / In-Memory Warning */}
+      {!loading && !error && !isPersisted && (
+        <Card className="p-4 border-amber-500/40 bg-amber-500/10 flex items-center gap-3 text-xs text-amber-200 font-mono">
+          <Database className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>
+            PostgreSQL persistence is unavailable (`persisted: false`). Any displayed comparison is in-memory only; persisted-run JSON export is disabled.
+          </span>
         </Card>
       )}
 
@@ -350,14 +363,33 @@ export function BenchmarksView() {
           </div>
           {ablationData?.available ? (
             <div className="space-y-2 text-xs font-mono">
-              {(ablationData.raw_payload?.variants || ablationData.ablations || []).map((v: any) => (
-                <div key={v.variant || v.ablation_id} className="p-3 rounded-lg border border-border/50 flex flex-wrap justify-between gap-2">
-                  <span>{v.variant} — {v.description}</span>
-                  <span>
-                    P95: {formatMetricMs(v.avg_p95_ms ?? v.metrics_json?.avg_p95_ms)} • Unsafe: {formatMetricCount(v.unsafe_mutations ?? v.metrics_json?.unsafe_mutations)}
-                  </span>
-                </div>
-              ))}
+              <div className="text-muted-foreground pb-1">
+                Persistence: {ablationData.persisted ? 'PostgreSQL (durable)' : 'In-memory only (not persisted)'}
+              </div>
+              {(ablationData.ablations || ablationData.raw_payload?.variants || []).map((v: any) => {
+                const metrics = v.metrics_json ?? v;
+                const statusLabel = formatAblationVariantStatus({
+                  status: v.status,
+                  sample_count: v.sample_count ?? metrics.sample_count,
+                  failure_reason: v.failure_reason ?? metrics.failure_reason,
+                });
+                return (
+                  <div key={v.variant || v.ablation_id} className="p-3 rounded-lg border border-border/50 space-y-1">
+                    <div className="flex flex-wrap justify-between gap-2">
+                      <span className="font-semibold text-foreground">{v.variant} — {v.description}</span>
+                      <Badge variant={v.status === 'completed' ? 'success' : 'warning'}>{statusLabel}</Badge>
+                    </div>
+                    <div className="flex flex-wrap gap-4 text-muted-foreground">
+                      <span>P95: {formatMetricMs(metrics.avg_p95_ms)}</span>
+                      <span>Std: {formatMetricMs(metrics.std_p95_ms)}</span>
+                      <span>Unsafe: {formatMetricCount(metrics.unsafe_mutations)}</span>
+                    </div>
+                    {(v.failure_reason || metrics.failure_reason) && (
+                      <div className="text-amber-300/90">{v.failure_reason || metrics.failure_reason}</div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           ) : (
             <p className="text-xs text-muted-foreground font-mono">
