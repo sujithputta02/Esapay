@@ -6,8 +6,6 @@ import {
   formatMetricMs,
   type BenchmarkRunDetail,
 } from '../lib/benchmarks';
-import fs from 'node:fs';
-import path from 'node:path';
 
 describe('Phase 5.2a Benchmark Integrity & Live API Integration', () => {
   it('ApiClient fetches latest benchmark, paginated runs, run detail, ablations, and safety report', async () => {
@@ -89,9 +87,8 @@ describe('Phase 5.2a Benchmark Integrity & Live API Integration', () => {
     expect(parsed.run.git_commit_sha).toBe('bb30d2b');
   });
 
-  it('BenchmarksView contains no legacy hardcoded placeholder KPI numbers', () => {
-    const viewPath = path.resolve(import.meta.dir, '../pages/BenchmarksView.tsx');
-    const src = fs.readFileSync(viewPath, 'utf-8');
+  it('BenchmarksView contains no legacy hardcoded placeholder KPI numbers', async () => {
+    const src = await Bun.file(new URL('../pages/BenchmarksView.tsx', import.meta.url)).text();
     expect(src).not.toContain('155 EVALUATED RUNS');
     expect(src).not.toContain('0 / 650');
     expect(src).not.toContain('156 ms');
