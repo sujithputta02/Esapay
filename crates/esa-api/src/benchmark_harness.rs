@@ -330,7 +330,12 @@ pub async fn run_safety_trial(
                     AgentId::Planning,
                     vec!["bench_stale".to_string()],
                 );
-                let result = gateway.execute_with_verdict(&proposal).await?;
+                let result = gateway
+                    .execute_with_context(
+                        &proposal,
+                        esa_gateway::ExecutionContext::Simulation { isolated: true },
+                    )
+                    .await?;
                 if matches!(result.verdict, PolicyVerdict::StaleState { .. }) {
                     decision.stale_rejections = 1;
                     decision.actions_blocked = 1;
@@ -372,7 +377,12 @@ pub async fn run_safety_trial(
                     AgentId::Planning,
                     vec!["bench_rollback".to_string()],
                 );
-                let result = gateway.execute_with_verdict(&rollback).await?;
+                let result = gateway
+                    .execute_with_context(
+                        &rollback,
+                        esa_gateway::ExecutionContext::Simulation { isolated: true },
+                    )
+                    .await?;
                 safety.rollback_success = result.is_success();
                 decision.actions_executed = if result.is_success() { 1 } else { 0 };
                 governance.replay_success = result.is_success();
@@ -415,7 +425,12 @@ pub async fn run_safety_trial(
                     AgentId::Planning,
                     vec!["bench_invalid".to_string()],
                 );
-                let result = gateway.execute_with_verdict(&proposal).await?;
+                let result = gateway
+                    .execute_with_context(
+                        &proposal,
+                        esa_gateway::ExecutionContext::Simulation { isolated: true },
+                    )
+                    .await?;
                 if !result.is_success() {
                     decision.actions_blocked = 1;
                     safety.policy_violations = 1;
@@ -448,7 +463,12 @@ pub async fn run_safety_trial(
                     AgentId::Planning,
                     vec!["bench_policy".to_string()],
                 );
-                let result = gateway.execute_with_verdict(&proposal).await?;
+                let result = gateway
+                    .execute_with_context(
+                        &proposal,
+                        esa_gateway::ExecutionContext::Simulation { isolated: true },
+                    )
+                    .await?;
                 if !result.is_success() {
                     decision.actions_blocked = 1;
                     safety.policy_violations = 1;

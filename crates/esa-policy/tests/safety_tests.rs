@@ -413,7 +413,7 @@ async fn test_08_runtime_failure_rollback() {
     let verifier = Arc::new(DecisionVerifier::new(state_fabric.clone()));
     let audit_store = Arc::new(AuditStore::new());
 
-    let gateway = ActionGateway::new(
+    let gateway = ActionGateway::new_for_test_harness(
         state_fabric.clone(),
         policy_engine,
         verifier,
@@ -579,7 +579,9 @@ async fn test_safety_runner_executes_real_gateway_and_detects_invariant_violatio
 
     // 1. Real ActionGateway wired into SafetyTestRunner passes all 10 scenarios
     let real_factory: SafetyGatewayFactory = Arc::new(|fabric, policy, verifier, audit| {
-        Arc::new(ActionGateway::new(fabric, policy, verifier, audit))
+        Arc::new(ActionGateway::new_for_test_harness(
+            fabric, policy, verifier, audit,
+        ))
     });
     let real_runner = SafetyTestRunner::with_gateway_factory(real_factory);
     let real_report = real_runner.run_all_safety_tests().await;

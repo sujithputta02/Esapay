@@ -662,6 +662,32 @@ async fn main() -> anyhow::Result<()> {
                     outcome,
                 });
             }
+            RuntimeEvent::ActionBlockedPendingGovernance {
+                proposal_id,
+                action_type,
+                workload_id,
+                reason,
+            } => {
+                broadcaster.send(TelemetryMessage::AgentActivity {
+                    agent_id: "governance_lockdown".to_string(),
+                    activity: format!(
+                        "Blocked {} on {} (proposal {}): {}",
+                        action_type, workload_id, proposal_id, reason
+                    ),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                });
+            }
+            RuntimeEvent::SimulationExecuted {
+                execution_id,
+                action_type,
+                outcome,
+            } => {
+                broadcaster.send(TelemetryMessage::ActionExecuted {
+                    execution_id,
+                    action_type: format!("SIM:{}", action_type),
+                    outcome,
+                });
+            }
             RuntimeEvent::PolicyDecision {
                 decision_id,
                 verdict,
@@ -5324,7 +5350,12 @@ async fn trigger_scenario(
                     vec!["snapshot_restore".to_string()],
                 );
 
-                let result = gateway.execute_with_verdict(&rollback_proposal).await?;
+                let result = gateway
+                    .execute_with_context(
+                        &rollback_proposal,
+                        esa_gateway::ExecutionContext::Simulation { isolated: true },
+                    )
+                    .await?;
 
                 let restored = state.state_fabric.get_workload(&workload_id).unwrap();
 

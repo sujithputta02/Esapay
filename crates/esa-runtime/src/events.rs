@@ -18,6 +18,17 @@ pub enum RuntimeEvent {
         action_type: String,
         workload_id: String,
     },
+    ActionBlockedPendingGovernance {
+        proposal_id: String,
+        action_type: String,
+        workload_id: String,
+        reason: String,
+    },
+    SimulationExecuted {
+        execution_id: String,
+        action_type: String,
+        outcome: String,
+    },
     ActionExecuted {
         execution_id: String,
         action_type: String,

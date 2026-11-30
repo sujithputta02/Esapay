@@ -50,7 +50,7 @@ async fn create_replica_mutates_state_and_restores_health() {
     let decision_verifier = Arc::new(DecisionVerifier::new(Arc::clone(&fabric)));
     let audit_store = Arc::new(AuditStore::new());
 
-    let gateway = ActionGateway::new(
+    let gateway = ActionGateway::new_for_test_harness(
         Arc::clone(&fabric),
         policy_engine,
         decision_verifier,

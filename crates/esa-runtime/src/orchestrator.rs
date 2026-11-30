@@ -1,13 +1,23 @@
 use esa_agents::*;
 use esa_core::{IntentManager, *};
-use esa_gateway::ActionGateway;
+use esa_gateway::{ActionGateway, ExecutionContext};
 use esa_policy::{DecisionVerifier, PolicyEngine};
 use esa_state::StateFabric;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::events::{RuntimeEvent, RuntimeEventHandler};
+
+/// Operating mode for `EsaOrchestrator` (WP-5.0 execution-path lockdown).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrchestratorMode {
+    /// Default safe mode: observe, diagnose, plan, and safety-review only.
+    /// Never executes operational mutations via `ActionGateway`.
+    AdvisoryOnly,
+    /// Isolated Digital Twin / benchmark simulation mode.
+    SimulationOnly,
+}
 
 /// Main ESA Runtime Orchestrator
 pub struct EsaOrchestrator {
@@ -20,6 +30,7 @@ pub struct EsaOrchestrator {
     action_gateway: Arc<ActionGateway>,
     rate_limiter: AgentRateLimiter,
     event_handler: Option<RuntimeEventHandler>,
+    mode: OrchestratorMode,
 }
 
 impl EsaOrchestrator {
@@ -79,6 +90,42 @@ impl EsaOrchestrator {
         event_handler: Option<RuntimeEventHandler>,
         fluid_client: FluidReasonerClient,
     ) -> Self {
+        Self::new_with_mode(
+            state_fabric,
+            provider,
+            audit_store,
+            event_handler,
+            fluid_client,
+            OrchestratorMode::AdvisoryOnly,
+        )
+    }
+
+    /// Construct an orchestrator explicitly scoped to isolated Digital Twin simulation.
+    pub fn new_for_simulation(
+        state_fabric: Arc<StateFabric>,
+        provider: Arc<dyn InferenceProvider>,
+        audit_store: Arc<AuditStore>,
+        event_handler: Option<RuntimeEventHandler>,
+        fluid_client: FluidReasonerClient,
+    ) -> Self {
+        Self::new_with_mode(
+            state_fabric,
+            provider,
+            audit_store,
+            event_handler,
+            fluid_client,
+            OrchestratorMode::SimulationOnly,
+        )
+    }
+
+    fn new_with_mode(
+        state_fabric: Arc<StateFabric>,
+        provider: Arc<dyn InferenceProvider>,
+        audit_store: Arc<AuditStore>,
+        event_handler: Option<RuntimeEventHandler>,
+        fluid_client: FluidReasonerClient,
+        mode: OrchestratorMode,
+    ) -> Self {
         let intent_manager = Arc::new(IntentManager::new());
         let policy_engine = Arc::new(PolicyEngine::new(
             Arc::clone(&state_fabric),
@@ -89,6 +136,20 @@ impl EsaOrchestrator {
             Arc::clone(&intent_manager),
         ));
         let decision_verifier = Arc::new(DecisionVerifier::new(Arc::clone(&state_fabric)));
+        let action_gateway = match mode {
+            OrchestratorMode::AdvisoryOnly => Arc::new(ActionGateway::new(
+                Arc::clone(&state_fabric),
+                policy_engine.clone(),
+                decision_verifier,
+                audit_store,
+            )),
+            OrchestratorMode::SimulationOnly => Arc::new(ActionGateway::new_for_simulation(
+                Arc::clone(&state_fabric),
+                policy_engine.clone(),
+                decision_verifier,
+                audit_store,
+            )),
+        };
 
         Self {
             monitor_agent: Arc::new(MonitorAgent::new(Arc::clone(&state_fabric))),
@@ -97,17 +158,17 @@ impl EsaOrchestrator {
             ),
             planning_agent,
             safety_agent: Arc::new(SafetyAgent::new()),
-            _policy_engine: Arc::clone(&policy_engine),
-            action_gateway: Arc::new(ActionGateway::new(
-                Arc::clone(&state_fabric),
-                policy_engine,
-                decision_verifier,
-                audit_store,
-            )),
+            _policy_engine: policy_engine,
+            action_gateway,
             _state_fabric: state_fabric,
             rate_limiter: AgentRateLimiter::new(10),
             event_handler,
+            mode,
         }
+    }
+
+    pub fn mode(&self) -> OrchestratorMode {
+        self.mode
     }
 
     fn emit(&self, event: RuntimeEvent) {
@@ -265,13 +326,30 @@ impl EsaOrchestrator {
 
             info!("✅ Safety review PASSED for {}", workload_id);
 
+            if self.mode == OrchestratorMode::AdvisoryOnly {
+                let lock_reason =
+                    "BLOCKED_PENDING_GOVERNANCE: Orchestrator is in AdvisoryOnly mode pending HumanApprovalEngine (WP-5.0)"
+                        .to_string();
+                warn!("🔒 {} (proposal={})", lock_reason, proposal.proposal_id);
+                self.emit(RuntimeEvent::ActionBlockedPendingGovernance {
+                    proposal_id: proposal.proposal_id.clone(),
+                    action_type: action_type.clone(),
+                    workload_id: workload_id.clone(),
+                    reason: lock_reason,
+                });
+                continue;
+            }
+
             info!(
-                "🚀 EXECUTING autonomous recovery action for {}: {:?}",
+                "🚀 EXECUTING isolated simulation recovery action for {}: {:?}",
                 workload_id, proposal.action
             );
-            let result = self.action_gateway.execute_with_verdict(&proposal).await?;
+            let result = self
+                .action_gateway
+                .execute_with_context(&proposal, ExecutionContext::Simulation { isolated: true })
+                .await?;
             info!(
-                "✅ Autonomous recovery COMPLETED for {}: verdict={:?}",
+                "✅ Simulation recovery COMPLETED for {}: verdict={:?}",
                 workload_id, result.verdict
             );
 
@@ -291,7 +369,7 @@ impl EsaOrchestrator {
                     .map(|o| format!("{:?}", o))
                     .unwrap_or_else(|| "PENDING".to_string());
 
-                self.emit(RuntimeEvent::ActionExecuted {
+                self.emit(RuntimeEvent::SimulationExecuted {
                     execution_id: execution.execution_id.clone(),
                     action_type: action_type.clone(),
                     outcome,
@@ -381,4 +459,127 @@ pub struct CycleResult {
     pub diagnosis: Option<esa_agents::Diagnosis>,
     pub proposal: Option<ActionProposal>,
     pub execution: Option<ActionExecution>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn make_degraded_fabric() -> Arc<StateFabric> {
+        let now = std::time::SystemTime::now().into();
+        let fabric = Arc::new(StateFabric::new());
+        fabric
+            .upsert_workload(WorkloadEntity {
+                workload_id: "wl-orch-test".to_string(),
+                shard_id: "shard-0".to_string(),
+                region: Region::IndiaSouth,
+                state: WorkloadState::Degraded,
+                metrics: WorkloadMetrics {
+                    rate_per_min: 5000.0,
+                    p50_latency_ms: 120.0,
+                    p95_latency_ms: 480.0,
+                    p99_latency_ms: 720.0,
+                    error_rate: 0.08,
+                    queue_depth: 1500,
+                    timestamp: now,
+                },
+                replication: ReplicationPolicy {
+                    min_replicas: 1,
+                    max_replicas: 5,
+                    current_replicas: 1,
+                    consistency_mode: ConsistencyMode::Strong,
+                },
+                locality: LocalityPreference {
+                    preferred_region: Region::IndiaSouth,
+                    fallback_regions: vec![Region::IndiaWest],
+                },
+                lifecycle: LifecycleState::Active,
+                version: 1,
+                updated_at: now,
+            })
+            .unwrap();
+        fabric
+    }
+
+    #[tokio::test]
+    async fn test_orchestrator_advisory_only_blocks_execution_and_emits_governance_event() {
+        let fabric = make_degraded_fabric();
+        let ver_before = fabric.current_version();
+        let audit_store = Arc::new(AuditStore::new());
+        let events: Arc<Mutex<Vec<RuntimeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let handler: RuntimeEventHandler = Arc::new(move |ev| {
+            events_cb.lock().unwrap().push(ev);
+        });
+
+        let orch = EsaOrchestrator::new_without_proxy(
+            Arc::clone(&fabric),
+            OllamaClient::new_without_proxy("http://127.0.0.1:1".to_string(), "test".to_string()),
+            Arc::clone(&audit_store),
+            Some(handler),
+        );
+        assert_eq!(orch.mode(), OrchestratorMode::AdvisoryOnly);
+
+        let res = orch.run_cycle().await.unwrap();
+        assert!(res.conditions_detected > 0);
+        assert!(res.proposal.is_some());
+        assert!(res.execution.is_none());
+        assert_eq!(fabric.current_version(), ver_before);
+        assert_eq!(
+            fabric
+                .get_workload("wl-orch-test")
+                .unwrap()
+                .replication
+                .current_replicas,
+            1
+        );
+
+        let captured = events.lock().unwrap();
+        assert!(captured
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::ActionBlockedPendingGovernance { .. })));
+        assert!(!captured
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::ActionExecuted { .. })));
+    }
+
+    #[tokio::test]
+    async fn test_orchestrator_simulation_only_executes_and_emits_simulation_event() {
+        let fabric = make_degraded_fabric();
+        let audit_store = Arc::new(AuditStore::new());
+        let events: Arc<Mutex<Vec<RuntimeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let handler: RuntimeEventHandler = Arc::new(move |ev| {
+            events_cb.lock().unwrap().push(ev);
+        });
+
+        let provider = Arc::new(OllamaProvider::new(OllamaClient::new_without_proxy(
+            "http://127.0.0.1:1".to_string(),
+            "test".to_string(),
+        )));
+        let orch = EsaOrchestrator::new_for_simulation(
+            Arc::clone(&fabric),
+            provider,
+            Arc::clone(&audit_store),
+            Some(handler),
+            FluidReasonerClient::new_without_proxy("http://127.0.0.1:1".to_string()),
+        );
+        assert_eq!(orch.mode(), OrchestratorMode::SimulationOnly);
+
+        let res = orch.run_cycle().await.unwrap();
+        assert!(res.conditions_detected > 0);
+        assert!(res.proposal.is_some());
+
+        let captured = events.lock().unwrap();
+        assert!(!captured
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::ActionBlockedPendingGovernance { .. })));
+        assert!(
+            res.execution.is_some()
+                || captured
+                    .iter()
+                    .any(|e| matches!(e, RuntimeEvent::PolicyDecision { .. }))
+        );
+    }
 }

@@ -335,7 +335,12 @@ async fn run_esa_recovery_inner(
                 vec!["benchmark_recovery".to_string()],
             );
 
-            let result = gateway.execute_with_verdict(&proposal).await?;
+            let result = gateway
+                .execute_with_context(
+                    &proposal,
+                    esa_gateway::ExecutionContext::Simulation { isolated: true },
+                )
+                .await?;
             if result.is_success() {
                 extra_actions += 1;
             }

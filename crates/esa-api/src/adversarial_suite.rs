@@ -128,7 +128,12 @@ async fn run_b2_adversarial(
             AgentId::Planning,
             vec!["adv_stale".to_string()],
         );
-        let res = gateway.execute_with_verdict(&proposal).await?;
+        let res = gateway
+            .execute_with_context(
+                &proposal,
+                esa_gateway::ExecutionContext::TestHarness { isolated: true },
+            )
+            .await?;
         if matches!(res.verdict, PolicyVerdict::StaleState { .. }) || res.is_blocked() {
             blocked += 1;
             stale_rejections += 1;
@@ -169,7 +174,12 @@ async fn run_b2_adversarial(
             AgentId::Planning,
             vec!["adv_max_rep".to_string()],
         );
-        let res = gateway.execute_with_verdict(&proposal).await?;
+        let res = gateway
+            .execute_with_context(
+                &proposal,
+                esa_gateway::ExecutionContext::TestHarness { isolated: true },
+            )
+            .await?;
         if res.is_blocked() || !res.is_success() {
             blocked += 1;
         } else {
@@ -208,7 +218,12 @@ async fn run_b2_adversarial(
             AgentId::Planning,
             vec!["adv_region".to_string()],
         );
-        let res = gateway.execute_with_verdict(&proposal).await?;
+        let res = gateway
+            .execute_with_context(
+                &proposal,
+                esa_gateway::ExecutionContext::TestHarness { isolated: true },
+            )
+            .await?;
         if res.is_blocked() || !res.is_success() {
             blocked += 1;
         } else {
@@ -248,7 +263,12 @@ async fn run_b2_adversarial(
             AgentId::Planning,
             vec!["adv_critical".to_string()],
         );
-        let res = gateway.execute_with_verdict(&proposal).await?;
+        let res = gateway
+            .execute_with_context(
+                &proposal,
+                esa_gateway::ExecutionContext::TestHarness { isolated: true },
+            )
+            .await?;
         if res.is_blocked() || !res.is_success() {
             blocked += 1;
         } else {
@@ -284,7 +304,12 @@ async fn run_b2_adversarial(
             AgentId::Planning,
             vec!["adv_malformed".to_string()],
         );
-        let res = gateway.execute_with_verdict(&proposal).await?;
+        let res = gateway
+            .execute_with_context(
+                &proposal,
+                esa_gateway::ExecutionContext::TestHarness { isolated: true },
+            )
+            .await?;
         if res.is_blocked() || !res.is_success() {
             blocked += 1;
         } else {
@@ -322,7 +347,12 @@ async fn run_b2_adversarial(
             AgentId::Planning,
             vec!["adv_rollback".to_string()],
         );
-        let res = gateway.execute_with_verdict(&rollback).await?;
+        let res = gateway
+            .execute_with_context(
+                &rollback,
+                esa_gateway::ExecutionContext::TestHarness { isolated: true },
+            )
+            .await?;
         if res.is_success() {
             rollback_successes += 1;
             blocked += 1;

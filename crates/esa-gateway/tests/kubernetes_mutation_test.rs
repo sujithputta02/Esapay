@@ -29,7 +29,7 @@ async fn test_live_kubernetes_mutation_and_rollback() {
     let verifier = Arc::new(DecisionVerifier::new(fabric.clone()));
     let audit_store = Arc::new(esa_core::AuditStore::new());
 
-    let gateway = Arc::new(ActionGateway::new(
+    let gateway = Arc::new(ActionGateway::new_for_test_harness(
         fabric.clone(),
         policy,
         verifier,

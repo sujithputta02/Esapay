@@ -65,36 +65,130 @@ impl GatewayResult {
     }
 }
 
+/// Explicit execution context enforcing WP-5.0 legacy execution-path lockdown.
+///
+/// Ordinary `ActionGateway::new(...)` instances default to `OperationalLocked` so that
+/// model-proposed or direct gateway calls cannot execute operational mutations until
+/// `HumanApprovalEngine` (WP-5.3) and `ActionGateway::execute_approved` (WP-5.4) exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionContext {
+    /// Operational path: locked down pending HumanApprovalEngine (WP-5.0).
+    OperationalLocked,
+    /// Isolated Digital Twin / benchmark simulation context.
+    Simulation { isolated: bool },
+    /// Explicit isolated test-harness context (`SafetyTestRunner` / integration tests).
+    TestHarness { isolated: bool },
+}
+
 pub struct ActionGateway {
     state_fabric: Arc<StateFabric>,
     policy_engine: Arc<PolicyEngine>,
     decision_verifier: Arc<DecisionVerifier>,
     audit_store: Arc<AuditStore>,
+    default_context: ExecutionContext,
 }
 
 impl ActionGateway {
+    /// Constructs an `ActionGateway` in `OperationalLocked` mode (fail-closed default).
     pub fn new(
         state_fabric: Arc<StateFabric>,
         policy_engine: Arc<PolicyEngine>,
         decision_verifier: Arc<DecisionVerifier>,
         audit_store: Arc<AuditStore>,
     ) -> Self {
+        Self::with_context(
+            state_fabric,
+            policy_engine,
+            decision_verifier,
+            audit_store,
+            ExecutionContext::OperationalLocked,
+        )
+    }
+
+    /// Constructs an `ActionGateway` scoped to an isolated Digital Twin simulation.
+    pub fn new_for_simulation(
+        state_fabric: Arc<StateFabric>,
+        policy_engine: Arc<PolicyEngine>,
+        decision_verifier: Arc<DecisionVerifier>,
+        audit_store: Arc<AuditStore>,
+    ) -> Self {
+        Self::with_context(
+            state_fabric,
+            policy_engine,
+            decision_verifier,
+            audit_store,
+            ExecutionContext::Simulation { isolated: true },
+        )
+    }
+
+    /// Constructs an `ActionGateway` scoped to an isolated test harness.
+    pub fn new_for_test_harness(
+        state_fabric: Arc<StateFabric>,
+        policy_engine: Arc<PolicyEngine>,
+        decision_verifier: Arc<DecisionVerifier>,
+        audit_store: Arc<AuditStore>,
+    ) -> Self {
+        Self::with_context(
+            state_fabric,
+            policy_engine,
+            decision_verifier,
+            audit_store,
+            ExecutionContext::TestHarness { isolated: true },
+        )
+    }
+
+    fn with_context(
+        state_fabric: Arc<StateFabric>,
+        policy_engine: Arc<PolicyEngine>,
+        decision_verifier: Arc<DecisionVerifier>,
+        audit_store: Arc<AuditStore>,
+        default_context: ExecutionContext,
+    ) -> Self {
         Self {
             state_fabric,
             policy_engine,
             decision_verifier,
             audit_store,
+            default_context,
         }
     }
 
-    /// Execute action with policy verdict tracking
+    pub fn default_context(&self) -> ExecutionContext {
+        self.default_context
+    }
+
+    /// Execute action using the gateway's configured default `ExecutionContext`.
+    /// For `ActionGateway::new(...)`, this is `OperationalLocked` and blocks operational mutations.
     pub async fn execute_with_verdict(
         &self,
         proposal: &ActionProposal,
     ) -> EsaResult<GatewayResult> {
+        self.execute_with_context(proposal, self.default_context)
+            .await
+    }
+
+    /// Execute action under an explicit `ExecutionContext` (fail-closed on locked or non-isolated contexts).
+    pub async fn execute_with_context(
+        &self,
+        proposal: &ActionProposal,
+        context: ExecutionContext,
+    ) -> EsaResult<GatewayResult> {
         let start_time = std::time::Instant::now();
         let trace_id = Uuid::new_v4().to_string();
         let decision_id = Uuid::new_v4().to_string();
+
+        // Fail closed on non-isolated simulation/test contexts
+        match context {
+            ExecutionContext::Simulation { isolated: false }
+            | ExecutionContext::TestHarness { isolated: false } => {
+                return Err(esa_core::EsaError::ActionExecutionFailed {
+                    reason:
+                        "Non-isolated simulation or test execution context rejected (fail-closed)"
+                            .to_string(),
+                });
+            }
+            _ => {}
+        }
 
         // Extract workload from action
         let workload_id = self.extract_workload_id(&proposal.action);
@@ -113,6 +207,30 @@ impl ActionGateway {
             before_state.clone(),
         )
         .with_policy_result(serde_json::to_value(&policy_result).unwrap_or_default());
+
+        // WP-5.0 Lockdown: OperationalLocked never executes mutations even if PolicyEngine
+        // returns Allowed for Low/Medium risk actions.
+        if matches!(context, ExecutionContext::OperationalLocked)
+            && matches!(policy_result.verdict, PolicyVerdict::Allowed)
+        {
+            let lock_reason =
+                "BLOCKED_PENDING_GOVERNANCE: Operational execution is locked down pending HumanApprovalEngine (WP-5.0)"
+                    .to_string();
+            warn!("🔒 {}", lock_reason);
+            audit = audit.with_outcome(AuditOutcome::RequiresApproval {
+                reason: lock_reason.clone(),
+            });
+            self.audit_store.append(audit);
+            return Ok(GatewayResult::new(
+                PolicyVerdict::RequiresApproval {
+                    reason: lock_reason.clone(),
+                },
+                decision_id,
+                trace_id,
+                start_time.elapsed().as_millis() as u64,
+                lock_reason,
+            ));
+        }
 
         match &policy_result.verdict {
             PolicyVerdict::Denied { reason } => {
@@ -836,11 +954,12 @@ impl esa_policy::SafetyGatewayExecutor for ActionGateway {
     }
 }
 
-/// Constructs a `SafetyTestRunner` wired to the real `ActionGateway` execution pipeline.
+/// Constructs a `SafetyTestRunner` wired to the real `ActionGateway` execution pipeline
+/// under an explicit isolated `TestHarness` execution context.
 pub fn create_safety_test_runner() -> esa_policy::SafetyTestRunner {
     let factory: esa_policy::SafetyGatewayFactory = Arc::new(
         |state_fabric, policy_engine, decision_verifier, audit_store| {
-            Arc::new(ActionGateway::new(
+            Arc::new(ActionGateway::new_for_test_harness(
                 state_fabric,
                 policy_engine,
                 decision_verifier,
@@ -913,7 +1032,7 @@ mod tests {
         let policy = Arc::new(PolicyEngine::new(Arc::clone(&fabric), intent_mgr));
         let verifier = Arc::new(DecisionVerifier::new(Arc::clone(&fabric)));
         let audit_store = Arc::new(AuditStore::new());
-        let gw = ActionGateway::new(
+        let gw = ActionGateway::new_for_test_harness(
             Arc::clone(&fabric),
             policy,
             verifier,
@@ -1102,5 +1221,113 @@ mod tests {
 
         // Clean up
         std::env::remove_var("KUBERNETES_ENABLED");
+    }
+
+    #[tokio::test]
+    async fn test_operational_locked_gateway_blocks_direct_execution_and_preserves_state() {
+        let (fabric, audit_store, _test_gw, wl) = make_gateway_test_fixture();
+        let ver_before = fabric.current_version();
+
+        let intent_mgr = Arc::new(esa_core::IntentManager::new());
+        let policy = Arc::new(PolicyEngine::new(Arc::clone(&fabric), intent_mgr));
+        let verifier = Arc::new(DecisionVerifier::new(Arc::clone(&fabric)));
+
+        // ActionGateway::new defaults to OperationalLocked
+        let gw = ActionGateway::new(
+            Arc::clone(&fabric),
+            policy,
+            verifier,
+            Arc::clone(&audit_store),
+        );
+        assert_eq!(gw.default_context(), ExecutionContext::OperationalLocked);
+
+        let proposal = ActionProposal::new(
+            ActionType::CreateReplica {
+                workload_id: wl.workload_id.clone(),
+                target_region: Region::IndiaSouth,
+                reason: "Bypass attempt via direct ActionGateway".to_string(),
+                expected_effect: ExpectedEffect {
+                    latency_delta_ms: Some(-50.0),
+                    throughput_delta_pct: None,
+                    error_rate_delta: None,
+                    queue_delta: None,
+                    description: "Scale".to_string(),
+                },
+                confidence: 0.95,
+                risk: esa_core::RiskLevel::Low,
+                state_version: ver_before,
+                rollback_enabled: true,
+            },
+            esa_core::AgentId::Planning,
+            vec!["ev-1".to_string()],
+        );
+
+        let res = gw.execute_with_verdict(&proposal).await.unwrap();
+        assert!(res.is_blocked());
+        assert!(!res.is_success());
+        assert!(res.execution.is_none());
+        assert!(matches!(
+            res.verdict,
+            PolicyVerdict::RequiresApproval { .. }
+        ));
+        assert_eq!(fabric.current_version(), ver_before);
+        assert_eq!(
+            fabric
+                .get_workload(&wl.workload_id)
+                .unwrap()
+                .replication
+                .current_replicas,
+            2
+        );
+        assert!(audit_store
+            .list_recent(5)
+            .iter()
+            .any(|a| matches!(a.final_outcome, AuditOutcome::RequiresApproval { .. })));
+    }
+
+    #[tokio::test]
+    async fn test_non_isolated_simulation_and_test_contexts_fail_closed() {
+        let (fabric, _audit_store, gw, wl) = make_gateway_test_fixture();
+        let ver_before = fabric.current_version();
+
+        let proposal = ActionProposal::new(
+            ActionType::CreateReplica {
+                workload_id: wl.workload_id.clone(),
+                target_region: Region::IndiaSouth,
+                reason: "Non-isolated context must fail closed".to_string(),
+                expected_effect: ExpectedEffect {
+                    latency_delta_ms: Some(-20.0),
+                    throughput_delta_pct: None,
+                    error_rate_delta: None,
+                    queue_delta: None,
+                    description: "Scale".to_string(),
+                },
+                confidence: 0.95,
+                risk: esa_core::RiskLevel::Low,
+                state_version: ver_before,
+                rollback_enabled: true,
+            },
+            esa_core::AgentId::Planning,
+            vec!["ev-1".to_string()],
+        );
+
+        for ctx in [
+            ExecutionContext::Simulation { isolated: false },
+            ExecutionContext::TestHarness { isolated: false },
+        ] {
+            let err = gw
+                .execute_with_context(&proposal, ctx)
+                .await
+                .expect_err("non-isolated context must fail closed");
+            assert!(err.to_string().contains("Non-isolated"));
+        }
+        assert_eq!(fabric.current_version(), ver_before);
+
+        // Isolated simulation context succeeds on isolated StateFabric
+        let sim_res = gw
+            .execute_with_context(&proposal, ExecutionContext::Simulation { isolated: true })
+            .await
+            .unwrap();
+        assert!(sim_res.is_success());
     }
 }

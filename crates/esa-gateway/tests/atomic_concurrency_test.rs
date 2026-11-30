@@ -18,7 +18,7 @@ async fn test_atomic_occ_concurrent_state_version_rejection() {
     let verifier = Arc::new(DecisionVerifier::new(fabric.clone()));
     let audit_store = Arc::new(esa_core::AuditStore::new());
 
-    let gateway = Arc::new(ActionGateway::new(
+    let gateway = Arc::new(ActionGateway::new_for_test_harness(
         fabric.clone(),
         policy,
         verifier,
