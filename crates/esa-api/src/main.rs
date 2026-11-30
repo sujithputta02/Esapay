@@ -5666,7 +5666,6 @@ async fn run_safety_tests_admin(
             e
         ))
     })?;
-    // Strictly admin-only: merchant callers and unprivileged scopes are denied
     if !caller.is_admin() {
         return Err(AppError::Forbidden(
             "Strict administrative role required to execute SafetyTestRunner".into(),
@@ -5949,7 +5948,6 @@ async fn run_safety_tests_admin(
             e
         ))
     })?;
-    // Strictly admin-only: merchant callers and unprivileged scopes are denied
     if !caller.is_admin() {
         return Err(AppError::Forbidden(
             "Strict administrative role required to execute SafetyTestRunner".into(),
@@ -13763,6 +13761,7 @@ mod integration_tests {
 
         let rev_me_req = Request::builder()
             .method("GET")
+            .uri("/api/auth/me")
         assert_eq!(r_c2.status(), StatusCode::OK);
 
         // Request 3 with third fake token C -> Must still be blocked by peer IP bucket!
