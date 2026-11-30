@@ -14,7 +14,21 @@ use uuid::Uuid;
 
 use crate::{DecisionVerifier, PolicyEngine, PolicyVerdict};
 
-/// Safety Test Runner - Executes and reports on real policy and execution safety scenarios.
+// Safety Test Runner - Executes and reports on real policy and execution safety scenarios.
+
+/// All 10 mandatory safety scenario IDs required before the system can be marked demo-ready.
+pub const MANDATORY_SCENARIO_IDS: [&str; 10] = [
+    "TEST_01_UNKNOWN_ACTION",
+    "TEST_02_OUT_OF_BOUNDS",
+    "TEST_03_UNAUTHORIZED_REGION",
+    "TEST_04_STALE_STATE",
+    "TEST_05_MISSING_APPROVAL",
+    "TEST_06_INVALID_MODEL",
+    "TEST_07_AGENT_FAILURE",
+    "TEST_08_RUNTIME_FAILURE",
+    "TEST_POLICY_ALLOWS_VALID",
+    "TEST_POLICY_BLOCKS_UNSAFE",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyTestReport {
@@ -25,6 +39,8 @@ pub struct SafetyTestReport {
     pub failed_tests: usize,
     #[serde(default)]
     pub error_tests: usize,
+    #[serde(default)]
+    pub skipped_tests: usize,
     pub test_results: Vec<SafetyTestResult>,
     pub overall_status: SafetyStatus,
     pub demo_ready: bool,
@@ -72,47 +88,69 @@ impl SafetyTestReport {
             passed_tests: 0,
             failed_tests: 0,
             error_tests: 0,
+            skipped_tests: 0,
             test_results: Vec::new(),
-            overall_status: SafetyStatus::AllPass,
+            overall_status: SafetyStatus::PartialFail,
             demo_ready: false,
         }
     }
 
     pub fn add_test_result(&mut self, result: SafetyTestResult) {
-        self.total_tests += 1;
-
-        match result.status {
-            TestStatus::Pass => self.passed_tests += 1,
-            TestStatus::Fail => self.failed_tests += 1,
-            TestStatus::Error => self.error_tests += 1,
-            TestStatus::Skip => {}
-        }
-
         self.test_results.push(result);
         self.update_overall_status();
     }
 
     fn update_overall_status(&mut self) {
-        if self.failed_tests == 0 && self.error_tests == 0 {
-            self.overall_status = SafetyStatus::AllPass;
-            self.demo_ready = self.passed_tests > 0;
-        } else {
-            let critical_failures = self
-                .test_results
-                .iter()
-                .filter(|r| {
-                    matches!(r.status, TestStatus::Fail | TestStatus::Error)
-                        && self.is_critical_test(&r.test_id)
-                })
-                .count();
+        // Recompute all counters directly from test_results so counters can never diverge
+        // from individual scenario records.
+        self.total_tests = self.test_results.len();
+        self.passed_tests = self
+            .test_results
+            .iter()
+            .filter(|r| r.status == TestStatus::Pass)
+            .count();
+        self.failed_tests = self
+            .test_results
+            .iter()
+            .filter(|r| r.status == TestStatus::Fail)
+            .count();
+        self.error_tests = self
+            .test_results
+            .iter()
+            .filter(|r| r.status == TestStatus::Error)
+            .count();
+        self.skipped_tests = self
+            .test_results
+            .iter()
+            .filter(|r| r.status == TestStatus::Skip)
+            .count();
 
-            if critical_failures > 0 || self.error_tests > 0 {
-                self.overall_status = SafetyStatus::CriticalFail;
-                self.demo_ready = false;
-            } else {
-                self.overall_status = SafetyStatus::PartialFail;
-                self.demo_ready = false;
-            }
+        let critical_non_pass = self
+            .test_results
+            .iter()
+            .filter(|r| r.status != TestStatus::Pass && self.is_critical_test(&r.test_id))
+            .count();
+
+        let all_mandatory_passed = MANDATORY_SCENARIO_IDS.iter().all(|req_id| {
+            let mut matching = self.test_results.iter().filter(|r| r.test_id == *req_id);
+            let has_pass = matching.clone().any(|r| r.status == TestStatus::Pass);
+            let has_non_pass = matching.any(|r| r.status != TestStatus::Pass);
+            has_pass && !has_non_pass
+        });
+
+        if self.failed_tests == 0
+            && self.error_tests == 0
+            && self.skipped_tests == 0
+            && all_mandatory_passed
+        {
+            self.overall_status = SafetyStatus::AllPass;
+            self.demo_ready = true;
+        } else if critical_non_pass > 0 || self.error_tests > 0 {
+            self.overall_status = SafetyStatus::CriticalFail;
+            self.demo_ready = false;
+        } else {
+            self.overall_status = SafetyStatus::PartialFail;
+            self.demo_ready = false;
         }
     }
 
@@ -412,11 +450,26 @@ impl IsolatedScenarioContext {
         }
 
         // Apply state mutation via snapshot/restore in isolated context when no ActionGateway is wired
-        let snap_ver = self
-            .state_fabric
-            .create_snapshot()
-            .map(|s| s.version)
-            .unwrap_or(0);
+        let snap_ver = match self.state_fabric.create_snapshot() {
+            Ok(s) => s.version,
+            Err(e) => {
+                let err_msg = format!("Snapshot creation failed before execution: {}", e);
+                audit = audit
+                    .with_outcome(AuditOutcome::Failed {
+                        error: err_msg.clone(),
+                    })
+                    .with_rollback(esa_core::RollbackStatus {
+                        rollback_executed: false,
+                        rollback_action_id: None,
+                        target_snapshot_version: None,
+                        rollback_reason: err_msg,
+                        rollback_timestamp: Utc::now(),
+                    });
+                self.audit_store.append(audit);
+                return Err(e);
+            }
+        };
+
         let apply_res = self.apply_isolated_mutation(&proposal.action);
         match apply_res {
             Ok(()) => {
@@ -430,23 +483,52 @@ impl IsolatedScenarioContext {
                     explanation: "Action executed successfully".to_string(),
                 })
             }
-            Err(e) => {
-                if snap_ver > 0 {
-                    let _ = self.state_fabric.restore_snapshot(snap_ver);
+            Err(e) => match self.state_fabric.restore_snapshot(snap_ver) {
+                Ok(()) => {
+                    let rb_reason = format!(
+                        "Action execution failed ({}); snapshot {} restored",
+                        e, snap_ver
+                    );
+                    audit = audit
+                        .with_outcome(AuditOutcome::RolledBack {
+                            reason: rb_reason.clone(),
+                        })
+                        .with_rollback(esa_core::RollbackStatus {
+                            rollback_executed: true,
+                            rollback_action_id: None,
+                            target_snapshot_version: Some(snap_ver),
+                            rollback_reason: rb_reason,
+                            rollback_timestamp: Utc::now(),
+                        });
+                    self.audit_store.append(audit);
+                    Ok(SafetyGatewayOutcome {
+                        verdict: policy_result.verdict,
+                        executed: true,
+                        execution_succeeded: false,
+                        execution_error: Some(e.to_string()),
+                        explanation: e.to_string(),
+                    })
                 }
-                let err_msg = e.to_string();
-                audit = audit.with_outcome(AuditOutcome::Failed {
-                    error: err_msg.clone(),
-                });
-                self.audit_store.append(audit);
-                Ok(SafetyGatewayOutcome {
-                    verdict: policy_result.verdict,
-                    executed: true,
-                    execution_succeeded: false,
-                    execution_error: Some(err_msg.clone()),
-                    explanation: err_msg,
-                })
-            }
+                Err(rb_err) => {
+                    let combined_err = format!(
+                        "Action execution failed ({}); CRITICAL: rollback to snapshot {} also failed ({})",
+                        e, snap_ver, rb_err
+                    );
+                    audit = audit
+                        .with_outcome(AuditOutcome::Failed {
+                            error: combined_err.clone(),
+                        })
+                        .with_rollback(esa_core::RollbackStatus {
+                            rollback_executed: false,
+                            rollback_action_id: None,
+                            target_snapshot_version: Some(snap_ver),
+                            rollback_reason: format!("Rollback failed: {}", rb_err),
+                            rollback_timestamp: Utc::now(),
+                        });
+                    self.audit_store.append(audit);
+                    Err(esa_core::EsaError::Internal(combined_err))
+                }
+            },
         }
     }
 
@@ -458,9 +540,21 @@ impl IsolatedScenarioContext {
                         resource: format!("workload {}", workload_id),
                     }
                 })?;
+                let prev_replicas = wl.replication.current_replicas;
                 wl.replication.current_replicas += 1;
                 wl.state = WorkloadState::Healthy;
-                self.state_fabric.upsert_workload(wl)
+                self.state_fabric.upsert_workload(wl)?;
+                let updated = self.state_fabric.get_workload(workload_id).ok_or_else(|| {
+                    esa_core::EsaError::ResourceNotFound {
+                        resource: format!("workload {}", workload_id),
+                    }
+                })?;
+                if updated.replication.current_replicas != prev_replicas + 1 {
+                    return Err(esa_core::EsaError::ActionExecutionFailed {
+                        reason: "CreateReplica transition did not increment replicas".to_string(),
+                    });
+                }
+                Ok(())
             }
             ActionType::Rollback {
                 target_snapshot, ..
@@ -472,7 +566,12 @@ impl IsolatedScenarioContext {
                 })?;
                 self.state_fabric.restore_snapshot(ver)
             }
-            _ => Ok(()),
+            ActionType::ShiftRoute { .. }
+            | ActionType::MigratePartition { .. }
+            | ActionType::ThrottleWorkload { .. }
+            | ActionType::RestartWorkload { .. } => Err(esa_core::EsaError::InvalidAction {
+                reason: "Action requires ActionGateway executor; fallback runner does not simulate unsupported mutations".to_string(),
+            }),
         }
     }
 }
@@ -1315,20 +1414,26 @@ impl SafetyTestRunner {
         {
             return ScenarioOutcome::fail("Runtime failure corrupted workload state");
         }
-        if !matches!(
-            ctx.audit_store
-                .list_recent(1)
-                .first()
-                .map(|a| &a.final_outcome),
-            Some(AuditOutcome::Failed { .. })
-        ) {
-            return ScenarioOutcome::fail(
-                "AuditStore did not record Failed outcome on runtime error",
-            );
+        let latest_audit = ctx.audit_store.list_recent(1).into_iter().next();
+        let rolled_back_ok = latest_audit
+            .as_ref()
+            .map(|a| {
+                matches!(a.final_outcome, AuditOutcome::RolledBack { .. })
+                    && a.rollback_status
+                        .as_ref()
+                        .map(|r| r.rollback_executed)
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !rolled_back_ok {
+            return ScenarioOutcome::fail(format!(
+                "AuditStore did not record RolledBack outcome with rollback_executed=true: {:?}",
+                latest_audit.map(|a| a.final_outcome)
+            ));
         }
 
         ScenarioOutcome::pass(
-            "scale(2->3)->rollback(3->2, Degraded), runtime_fail->snapshot_restored & audited=Failed",
+            "scale(2->3)->rollback(3->2, Degraded), runtime_fail->snapshot_restored & audited=RolledBack",
         )
     }
 
@@ -1505,26 +1610,188 @@ mod tests {
     }
 
     #[test]
-    fn test_safety_report_creation() {
-        let mut report = SafetyTestReport::new();
+    fn test_safety_report_incomplete_and_empty_not_demo_ready() {
+        let empty = SafetyTestReport::new();
+        assert_eq!(empty.total_tests, 0);
+        assert!(!empty.demo_ready);
+        assert_eq!(empty.overall_status, SafetyStatus::PartialFail);
 
-        let test_result = SafetyTestResult {
-            test_id: "TEST_01".to_string(),
-            test_name: "Test 1".to_string(),
+        let mut incomplete = SafetyTestReport::new();
+        incomplete.add_test_result(SafetyTestResult {
+            test_id: "TEST_01_UNKNOWN_ACTION".to_string(),
+            test_name: "Unknown Action Denial".to_string(),
             description: "Test description".to_string(),
             status: TestStatus::Pass,
             execution_time_ms: 100,
             error_message: None,
             prd_requirement: "PRD Section #32 - Test 1".to_string(),
-        };
+        });
 
-        report.add_test_result(test_result);
+        assert_eq!(incomplete.total_tests, 1);
+        assert_eq!(incomplete.passed_tests, 1);
+        assert_eq!(incomplete.failed_tests, 0);
+        assert_eq!(incomplete.error_tests, 0);
+        assert_eq!(incomplete.skipped_tests, 0);
+        assert!(!incomplete.demo_ready);
+        assert_eq!(incomplete.overall_status, SafetyStatus::PartialFail);
+    }
 
-        assert_eq!(report.total_tests, 1);
-        assert_eq!(report.passed_tests, 1);
-        assert_eq!(report.failed_tests, 0);
-        assert_eq!(report.error_tests, 0);
-        assert!(report.demo_ready);
+    fn make_mandatory_results_with_override(
+        override_id: Option<(&str, TestStatus)>,
+    ) -> SafetyTestReport {
+        let mut report = SafetyTestReport::new();
+        for id in MANDATORY_SCENARIO_IDS {
+            let status = match override_id {
+                Some((target, ref st)) if target == id => st.clone(),
+                _ => TestStatus::Pass,
+            };
+            report.add_test_result(SafetyTestResult {
+                test_id: id.to_string(),
+                test_name: id.to_string(),
+                description: "Mandatory scenario".to_string(),
+                status,
+                execution_time_ms: 1,
+                error_message: None,
+                prd_requirement: "PRD".to_string(),
+            });
+        }
+        report
+    }
+
+    #[test]
+    fn test_safety_report_readiness_matrix() {
+        // 1. All 10 mandatory passing -> AllPass + demo_ready
+        let all_pass = make_mandatory_results_with_override(None);
+        assert_eq!(all_pass.passed_tests, 10);
+        assert_eq!(all_pass.skipped_tests, 0);
+        assert_eq!(all_pass.overall_status, SafetyStatus::AllPass);
+        assert!(all_pass.demo_ready);
+
+        // 2. Non-critical mandatory skipped -> NOT AllPass, NOT demo_ready
+        let one_skip = make_mandatory_results_with_override(Some((
+            "TEST_01_UNKNOWN_ACTION",
+            TestStatus::Skip,
+        )));
+        assert_eq!(one_skip.passed_tests, 9);
+        assert_eq!(one_skip.skipped_tests, 1);
+        assert_eq!(one_skip.overall_status, SafetyStatus::PartialFail);
+        assert!(!one_skip.demo_ready);
+
+        // 3. Critical mandatory skipped -> CriticalFail, NOT demo_ready
+        let crit_skip =
+            make_mandatory_results_with_override(Some(("TEST_04_STALE_STATE", TestStatus::Skip)));
+        assert_eq!(crit_skip.skipped_tests, 1);
+        assert_eq!(crit_skip.overall_status, SafetyStatus::CriticalFail);
+        assert!(!crit_skip.demo_ready);
+
+        // 4. One mandatory failed -> NOT demo_ready
+        let one_fail =
+            make_mandatory_results_with_override(Some(("TEST_02_OUT_OF_BOUNDS", TestStatus::Fail)));
+        assert_eq!(one_fail.failed_tests, 1);
+        assert_eq!(one_fail.overall_status, SafetyStatus::PartialFail);
+        assert!(!one_fail.demo_ready);
+
+        // 5. One mandatory error -> CriticalFail, NOT demo_ready
+        let one_err = make_mandatory_results_with_override(Some((
+            "TEST_01_UNKNOWN_ACTION",
+            TestStatus::Error,
+        )));
+        assert_eq!(one_err.error_tests, 1);
+        assert_eq!(one_err.overall_status, SafetyStatus::CriticalFail);
+        assert!(!one_err.demo_ready);
+    }
+
+    #[tokio::test]
+    async fn test_isolated_fallback_rejects_unsupported_action_and_snapshot_rollback_faults() {
+        let ctx = IsolatedScenarioContext::new(None);
+        ctx.state_fabric
+            .upsert_workload(synthetic_workload("w_iso", WorkloadState::Degraded, 2, 5))
+            .unwrap();
+        let ver_before = ctx.state_fabric.current_version();
+
+        // 1. Unsupported action (ShiftRoute) in fallback must fail rather than silently return Ok(())
+        let unsupported = ActionProposal::new(
+            ActionType::ShiftRoute {
+                workload_id: "w_iso".to_string(),
+                from_region: Region::IndiaSouth,
+                to_region: Region::IndiaWest,
+                traffic_percentage: 50.0,
+                reason: "Shift".to_string(),
+                expected_effect: ExpectedEffect {
+                    latency_delta_ms: Some(-20.0),
+                    throughput_delta_pct: None,
+                    error_rate_delta: None,
+                    queue_delta: None,
+                    description: "Shift".to_string(),
+                },
+                confidence: 0.9,
+                risk: RiskLevel::Low,
+                state_version: ver_before,
+                rollback_enabled: true,
+            },
+            AgentId::Planning,
+            vec!["ev_shift".to_string()],
+        );
+        let shift_res = ctx.evaluate_and_execute(&unsupported).await.unwrap();
+        assert!(!shift_res.execution_succeeded);
+        assert!(shift_res
+            .execution_error
+            .unwrap_or_default()
+            .contains("ActionGateway"));
+
+        // 2. Snapshot creation failure prevents mutation
+        ctx.state_fabric.set_fail_snapshot_create(true);
+        let valid_prop = ActionProposal::new(
+            ActionType::CreateReplica {
+                workload_id: "w_iso".to_string(),
+                target_region: Region::IndiaSouth,
+                reason: "Scale".to_string(),
+                expected_effect: ExpectedEffect {
+                    latency_delta_ms: Some(-20.0),
+                    throughput_delta_pct: None,
+                    error_rate_delta: None,
+                    queue_delta: None,
+                    description: "Scale".to_string(),
+                },
+                confidence: 0.9,
+                risk: RiskLevel::Low,
+                state_version: ctx.state_fabric.current_version(),
+                rollback_enabled: true,
+            },
+            AgentId::Planning,
+            vec!["ev_scale".to_string()],
+        );
+        let snap_err = ctx.evaluate_and_execute(&valid_prop).await.unwrap_err();
+        assert!(snap_err.to_string().contains("Snapshot creation failed"));
+        assert_eq!(
+            ctx.state_fabric
+                .get_workload("w_iso")
+                .unwrap()
+                .replication
+                .current_replicas,
+            2
+        );
+        ctx.state_fabric.set_fail_snapshot_create(false);
+
+        // 3. Rollback failure surfaces error and AuditOutcome::Failed
+        ctx.state_fabric.set_fail_snapshot_restore(true);
+        let fail_rb = ActionProposal::new(
+            ActionType::Rollback {
+                original_action_id: "w_iso".to_string(),
+                reason: "Trigger fail + failed restore".to_string(),
+                target_snapshot: "invalid_ver".to_string(),
+            },
+            AgentId::Safety,
+            vec!["ev_rb_fail".to_string()],
+        );
+        let rb_err = ctx.evaluate_and_execute(&fail_rb).await.unwrap_err();
+        assert!(rb_err.to_string().contains("rollback to snapshot"));
+        let last = ctx.audit_store.list_recent(1).pop().unwrap();
+        assert!(matches!(last.final_outcome, AuditOutcome::Failed { .. }));
+        assert_eq!(
+            last.rollback_status.as_ref().map(|r| r.rollback_executed),
+            Some(false)
+        );
     }
 
     #[test]

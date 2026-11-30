@@ -1,6 +1,7 @@
 use chrono::Utc;
 use dashmap::DashMap;
 use esa_core::{EsaResult, StateSnapshot, WorkloadEntity, WorkloadMetrics};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// State Fabric - In-memory state management with atomic OCC version tracking
@@ -8,6 +9,8 @@ pub struct StateFabric {
     workloads: Arc<DashMap<String, WorkloadEntity>>,
     version: Arc<parking_lot::RwLock<u64>>,
     snapshots: Arc<DashMap<u64, StateSnapshot>>,
+    fail_snapshot_create: Arc<AtomicBool>,
+    fail_snapshot_restore: Arc<AtomicBool>,
 }
 
 impl StateFabric {
@@ -16,7 +19,19 @@ impl StateFabric {
             workloads: Arc::new(DashMap::new()),
             version: Arc::new(parking_lot::RwLock::new(0)),
             snapshots: Arc::new(DashMap::new()),
+            fail_snapshot_create: Arc::new(AtomicBool::new(false)),
+            fail_snapshot_restore: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Fault-injection hook for testing fail-closed snapshot creation handling.
+    pub fn set_fail_snapshot_create(&self, fail: bool) {
+        self.fail_snapshot_create.store(fail, Ordering::SeqCst);
+    }
+
+    /// Fault-injection hook for testing fail-closed snapshot restoration handling.
+    pub fn set_fail_snapshot_restore(&self, fail: bool) {
+        self.fail_snapshot_restore.store(fail, Ordering::SeqCst);
     }
 
     pub fn current_version(&self) -> u64 {
@@ -95,6 +110,12 @@ impl StateFabric {
     }
 
     pub fn create_snapshot(&self) -> EsaResult<StateSnapshot> {
+        if self.fail_snapshot_create.load(Ordering::SeqCst) {
+            return Err(esa_core::EsaError::Internal(
+                "Snapshot creation failed (fault injected)".to_string(),
+            ));
+        }
+
         let version = self.current_version();
         let snapshot = StateSnapshot {
             workload_entities: self
@@ -116,6 +137,13 @@ impl StateFabric {
     }
 
     pub fn restore_snapshot(&self, version: u64) -> EsaResult<()> {
+        if self.fail_snapshot_restore.load(Ordering::SeqCst) {
+            return Err(esa_core::EsaError::Internal(format!(
+                "Snapshot restore failed for version {} (fault injected)",
+                version
+            )));
+        }
+
         if let Some(snapshot) = self.get_snapshot(version) {
             self.workloads.clear();
             for (id, workload) in snapshot.workload_entities {
