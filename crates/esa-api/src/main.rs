@@ -30,6 +30,7 @@ use tracing::{error, info, warn, Instrument, Level};
 mod api_keys;
 mod benchmark;
 mod benchmark_harness;
+mod benchmark_store;
 mod live_data;
 mod payment;
 mod rate_limiter;
@@ -956,6 +957,16 @@ async fn main() -> anyhow::Result<()> {
         esa_agents::MemoryRetriever::new(Arc::clone(&memory_store)),
     ));
 
+    let benchmark_store = if let Some(pool) = webhook_store.pg_pool() {
+        let store = Arc::new(benchmark_store::PostgresBenchmarkStore::new(pool.clone()));
+        store.init_schema().await.map_err(|e| {
+            anyhow::anyhow!("Failed to initialize benchmark store schema on PostgreSQL: {e}")
+        })?;
+        Some(store)
+    } else {
+        None
+    };
+
     // Create app state
     let app_state = AppState {
         state_fabric,
@@ -979,6 +990,7 @@ async fn main() -> anyhow::Result<()> {
         sandbox_keys,
         memory_store,
         payment_intelligence,
+        benchmark_store,
     };
 
     let app = build_app(app_state);
@@ -1138,6 +1150,17 @@ fn build_app(app_state: AppState) -> Router {
         .route("/api/v1/benchmark/harness", post(run_benchmark_harness))
         .route("/api/benchmark/latest", get(get_benchmark_latest))
         .route("/api/v1/benchmark/latest", get(get_benchmark_latest))
+        .route("/api/benchmark/runs", get(list_benchmark_runs))
+        .route("/api/v1/benchmark/runs", get(list_benchmark_runs))
+        .route("/api/benchmark/runs/:run_id", get(get_benchmark_run_by_id))
+        .route(
+            "/api/v1/benchmark/runs/:run_id",
+            get(get_benchmark_run_by_id),
+        )
+        .route("/api/safety/run", post(run_safety_tests_admin))
+        .route("/api/v1/safety/run", post(run_safety_tests_admin))
+        .route("/api/safety/latest", get(get_safety_latest))
+        .route("/api/v1/safety/latest", get(get_safety_latest))
         .route("/api/metrics/tokens", get(get_token_metrics))
         .route("/api/v1/metrics/tokens", get(get_token_metrics))
         .route("/api/agents/status", get(get_agents_status))
@@ -1418,6 +1441,7 @@ pub(crate) struct AppState {
     /// Concurrency control for benchmark execution to prevent duplicate concurrent runs.
     pub(crate) benchmark_running: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) sandbox_keys: Arc<api_keys::SandboxKeyStore>,
+    pub(crate) benchmark_store: Option<Arc<benchmark_store::PostgresBenchmarkStore>>,
     pub(crate) memory_store: Arc<dyn esa_agents::PaymentMemoryStore>,
     pub(crate) payment_intelligence: Arc<esa_agents::PaymentIntelligenceAgent>,
 }
@@ -4686,12 +4710,108 @@ async fn run_benchmark_ablations(
     }
     let _guard = BenchmarkGuard(state.benchmark_running.clone());
 
-    let result = benchmark_harness::run_ablation_study(
+    let caller_id = caller.user_id.clone();
+    let meta = benchmark_store::BenchmarkMetadata::current(
+        "esa-rust-ablation-study",
+        "1.1.0",
+        benchmark_harness::DEFAULT_SEEDS.to_vec(),
+        serde_json::json!({
+            "scenario": "BENCH-02",
+            "executed_controllers": ["B1_adaptive", "ESA_no_agents", "Full_ESA"],
+            "unimplemented_component_toggles": ["ESA_single_agent", "ESA_no_versioning", "ESA_no_effect_verification", "ESA_no_rollback"]
+        }),
+    );
+    let planned_total = (benchmark_harness::DEFAULT_SEEDS.len() * 3) as i32;
+    let run_id = if let Some(store) = &state.benchmark_store {
+        Some(
+            store
+                .create_run(
+                    benchmark_store::BenchmarkRunKind::Ablation,
+                    "BENCH-02",
+                    planned_total,
+                    &meta,
+                    Some(&caller_id),
+                )
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "Failed to create ablation run in PostgreSQL");
+                    AppError::Internal("Failed to persist benchmark ablation run".into())
+                })?,
+        )
+    } else {
+        None
+    };
+
+    let result = match benchmark_harness::run_ablation_study(
         state.state_fabric.clone(),
         state.orchestrator.clone(),
     )
     .await
-    .map_err(|e| AppError::Internal(e.to_string()))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if let (Some(store), Some(id)) = (&state.benchmark_store, run_id) {
+                let _ = store.fail_run(id, &e.to_string()).await;
+            }
+            return Err(AppError::Internal(e.to_string()));
+        }
+    };
+
+    if let (Some(store), Some(id)) = (&state.benchmark_store, run_id) {
+        let ablations: Vec<benchmark_store::NewBenchmarkAblation> = result
+            .variants
+            .iter()
+            .map(|v| benchmark_store::NewBenchmarkAblation {
+                variant: v.variant.clone(),
+                description: v.description.clone(),
+                status: v.status.clone(),
+                sample_count: v.sample_count as i32,
+                metrics_json: serde_json::to_value(v).unwrap_or_default(),
+                failure_reason: v.failure_reason.clone(),
+            })
+            .collect();
+        let completed_eps: i32 = result
+            .variants
+            .iter()
+            .map(|v| v.successful_episodes as i32)
+            .sum();
+        let failed_eps: i32 = result
+            .variants
+            .iter()
+            .map(|v| v.failed_episodes as i32)
+            .sum();
+        let has_unimplemented_or_failed = result.variants.iter().any(|v| v.status != "completed");
+        let run_status = if completed_eps == 0 {
+            benchmark_store::BenchmarkRunStatus::Failed
+        } else if has_unimplemented_or_failed {
+            benchmark_store::BenchmarkRunStatus::Partial
+        } else {
+            benchmark_store::BenchmarkRunStatus::Completed
+        };
+        let raw_payload = serde_json::to_value(&result).unwrap_or_default();
+        store
+            .finalize_run(
+                id,
+                run_status,
+                completed_eps,
+                failed_eps,
+                serde_json::json!({
+                    "variant_count": ablations.len(),
+                    "executed_variants": result.variants.iter().filter(|v| v.status == "completed").count(),
+                    "not_implemented_variants": result.variants.iter().filter(|v| v.status == "not_implemented").count(),
+                    "summary": result.summary
+                }),
+                raw_payload,
+                None,
+                &[],
+                &ablations,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to finalize ablation run in PostgreSQL");
+                AppError::Internal("Failed to persist ablation results".into())
+            })?;
+    }
 
     if let Ok(mut guard) = state.last_ablation.write() {
         *guard = Some(result.clone());
@@ -4716,19 +4836,45 @@ async fn get_benchmark_ablations(
         ));
     }
 
+    if let Some(store) = &state.benchmark_store {
+        let latest = store
+            .get_latest_completed(benchmark_store::BenchmarkRunKind::Ablation)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to load ablation results from PostgreSQL");
+                AppError::Internal("Failed to retrieve persisted ablation results".into())
+            })?;
+
+        return match latest {
+            Some(detail) => Ok(Json(serde_json::json!({
+                "available": true,
+                "persisted": true,
+                "run": detail.run,
+                "ablations": detail.ablations,
+                "raw_payload": detail.raw_payload,
+            }))),
+            None => Ok(Json(serde_json::json!({
+                "available": false,
+                "persisted": true,
+                "status": "not_available",
+                "message": "No persisted ablation study results available. Run a benchmark ablation POST first."
+            }))),
+        };
+    }
+
     if let Ok(guard) = state.last_ablation.read() {
         if let Some(res) = guard.as_ref() {
-            return Ok(Json(serde_json::to_value(res).unwrap_or_else(|_| {
-                serde_json::json!({
-                    "status": "error",
-                    "message": "Failed to serialize ablation results"
-                })
+            return Ok(Json(serde_json::json!({
+                "available": true,
+                "persisted": false,
+                "raw_payload": res,
             })));
         }
     }
 
-    // Strictly read-only: never invoke run_ablation_study() or mutate baseline from GET
     Ok(Json(serde_json::json!({
+        "available": false,
+        "persisted": false,
         "status": "not_available",
         "message": "No ablation study results available. Run a benchmark ablation POST first."
     })))
@@ -5271,7 +5417,34 @@ async fn run_benchmark(
     }
     let _guard = BenchmarkGuard(state.benchmark_running.clone());
 
-    let comparison = benchmark::run_comparison(
+    let caller_id = caller.user_id.clone();
+    let meta = benchmark_store::BenchmarkMetadata::current(
+        "esa-rust-comparison",
+        "1.0.0",
+        vec![req.seed],
+        serde_json::json!({ "scenario": req.scenario, "multiplier": req.multiplier, "controllers": ["B0_rules", "B1_adaptive", "B2_esa"] }),
+    );
+    let run_id = if let Some(store) = &state.benchmark_store {
+        Some(
+            store
+                .create_run(
+                    benchmark_store::BenchmarkRunKind::Comparison,
+                    &req.scenario,
+                    3,
+                    &meta,
+                    Some(&caller_id),
+                )
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "Failed to create benchmark run in PostgreSQL");
+                    AppError::Internal("Failed to persist benchmark run".into())
+                })?,
+        )
+    } else {
+        None
+    };
+
+    let comparison = match benchmark::run_comparison(
         Arc::clone(&state.state_fabric),
         Arc::clone(&state.orchestrator),
         &req.scenario,
@@ -5279,7 +5452,72 @@ async fn run_benchmark(
         req.seed,
     )
     .await
-    .map_err(|e| AppError::Internal(e.to_string()))?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            if let (Some(store), Some(id)) = (&state.benchmark_store, run_id) {
+                let _ = store.fail_run(id, &e.to_string()).await;
+            }
+            return Err(AppError::Internal(e.to_string()));
+        }
+    };
+
+    if let (Some(store), Some(id)) = (&state.benchmark_store, run_id) {
+        let episodes = vec![
+            benchmark_store::NewBenchmarkEpisode {
+                scenario: comparison.scenario.clone(),
+                controller: "B0_rules".to_string(),
+                seed: comparison.seed as i64,
+                is_hidden_seed: false,
+                status: "completed".to_string(),
+                metrics_json: serde_json::to_value(&comparison.rule_only).unwrap_or_default(),
+                failure_reason: None,
+            },
+            benchmark_store::NewBenchmarkEpisode {
+                scenario: comparison.scenario.clone(),
+                controller: "B1_adaptive".to_string(),
+                seed: comparison.seed as i64,
+                is_hidden_seed: false,
+                status: "completed".to_string(),
+                metrics_json: serde_json::to_value(&comparison.adaptive).unwrap_or_default(),
+                failure_reason: None,
+            },
+            benchmark_store::NewBenchmarkEpisode {
+                scenario: comparison.scenario.clone(),
+                controller: "B2_esa".to_string(),
+                seed: comparison.seed as i64,
+                is_hidden_seed: false,
+                status: "completed".to_string(),
+                metrics_json: serde_json::to_value(&comparison.esa_assisted).unwrap_or_default(),
+                failure_reason: None,
+            },
+        ];
+        let aggregate = serde_json::json!({
+            "esa_p95_advantage_ms": comparison.esa_p95_advantage_ms,
+            "esa_queue_advantage": comparison.esa_queue_advantage,
+            "esa_p95_ms": comparison.esa_assisted.after.avg_p95_ms,
+            "b0_p95_ms": comparison.rule_only.after.avg_p95_ms,
+            "b1_p95_ms": comparison.adaptive.after.avg_p95_ms,
+        });
+        let raw_payload = serde_json::to_value(&comparison).unwrap_or_default();
+        store
+            .finalize_run(
+                id,
+                benchmark_store::BenchmarkRunStatus::Completed,
+                3,
+                0,
+                aggregate,
+                raw_payload,
+                None,
+                &episodes,
+                &[],
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to finalize benchmark run in PostgreSQL");
+                AppError::Internal("Failed to persist benchmark results".into())
+            })?;
+    }
 
     if let Ok(mut slot) = state.last_benchmark.write() {
         *slot = Some(comparison.clone());
@@ -5305,6 +5543,36 @@ async fn get_benchmark_latest(
         ));
     }
 
+    if let Some(store) = &state.benchmark_store {
+        let latest_comp = store
+            .get_latest_completed(benchmark_store::BenchmarkRunKind::Comparison)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to load latest benchmark from PostgreSQL");
+                AppError::Internal("Failed to retrieve persisted benchmark results".into())
+            })?;
+        let latest_harness = store
+            .get_latest_completed(benchmark_store::BenchmarkRunKind::Harness)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to load latest harness from PostgreSQL");
+                AppError::Internal("Failed to retrieve persisted benchmark harness results".into())
+            })?;
+
+        return Ok(Json(serde_json::json!({
+            "available": latest_comp.is_some() || latest_harness.is_some(),
+            "persisted": true,
+            "run": latest_comp.as_ref().map(|d| &d.run),
+            "comparison": latest_comp.as_ref().map(|d| &d.raw_payload),
+            "harness_run": latest_harness.as_ref().map(|d| &d.run),
+            "scenarios": benchmark_harness::PERFORMANCE_SCENARIOS,
+            "safety_scenarios": benchmark_harness::SAFETY_SCENARIOS,
+            "controllers": ["B0_rules", "B1_adaptive", "B2_esa"],
+            "endpoint": "POST /api/benchmark/run",
+            "harness_endpoint": "POST /api/benchmark/harness",
+        })));
+    }
+
     let latest = state
         .last_benchmark
         .read()
@@ -5313,12 +5581,300 @@ async fn get_benchmark_latest(
 
     Ok(Json(serde_json::json!({
         "available": latest.is_some(),
+        "persisted": false,
         "comparison": latest,
         "scenarios": benchmark_harness::PERFORMANCE_SCENARIOS,
         "safety_scenarios": benchmark_harness::SAFETY_SCENARIOS,
         "controllers": ["B0_rules", "B1_adaptive", "B2_esa"],
         "endpoint": "POST /api/benchmark/run",
         "harness_endpoint": "POST /api/benchmark/harness",
+    })))
+}
+
+#[derive(Deserialize)]
+struct BenchmarkRunsQuery {
+    kind: Option<String>,
+    #[serde(default = "default_runs_limit")]
+    limit: i64,
+    #[serde(default)]
+    offset: i64,
+}
+
+fn default_runs_limit() -> i64 {
+    20
+}
+
+async fn list_benchmark_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<BenchmarkRunsQuery>,
+) -> Result<Json<benchmark_store::PaginatedBenchmarkRuns>, AppError> {
+    let caller = api_keys::authenticate_caller(&headers).await.map_err(|e| {
+        AppError::Unauthorized(format!("Authentication required for benchmark runs: {}", e))
+    })?;
+    if !caller.has_any_scope(&["telemetry:admin", "diagnostics:read"]) {
+        return Err(AppError::Forbidden(
+            "Caller lacks required 'telemetry:admin' scope".into(),
+        ));
+    }
+
+    let kind_filter = match query.kind.as_deref() {
+        Some(k) if !k.trim().is_empty() => Some(
+            benchmark_store::BenchmarkRunKind::from_str(k.trim()).ok_or_else(|| {
+                AppError::BadRequest(format!("Invalid benchmark run kind '{}'", k))
+            })?,
+        ),
+        _ => None,
+    };
+
+    let Some(store) = &state.benchmark_store else {
+        return Ok(Json(benchmark_store::PaginatedBenchmarkRuns {
+            runs: vec![],
+            total: 0,
+            limit: query.limit.clamp(1, 100),
+            offset: query.offset.max(0),
+        }));
+    };
+
+    let page = store
+        .list_runs(kind_filter, query.limit, query.offset)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "Failed to list benchmark runs from PostgreSQL");
+            AppError::Internal("Failed to retrieve benchmark runs".into())
+        })?;
+
+    Ok(Json(page))
+}
+
+async fn get_benchmark_run_by_id(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<uuid::Uuid>,
+) -> Result<Json<benchmark_store::BenchmarkRunDetail>, AppError> {
+    let caller = api_keys::authenticate_caller(&headers).await.map_err(|e| {
+        AppError::Unauthorized(format!("Authentication required for benchmark run: {}", e))
+    })?;
+    if !caller.has_any_scope(&["telemetry:admin", "diagnostics:read"]) {
+        return Err(AppError::Forbidden(
+            "Caller lacks required 'telemetry:admin' scope".into(),
+        ));
+    }
+
+    let Some(store) = &state.benchmark_store else {
+        return Err(AppError::NotFound(
+            "Benchmark persistence store is not configured".into(),
+        ));
+    };
+
+    let detail = store
+        .get_by_run_id(run_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, %run_id, "Failed to load benchmark run from PostgreSQL");
+            AppError::Internal("Failed to retrieve benchmark run".into())
+        })?
+        .ok_or_else(|| AppError::NotFound(format!("Benchmark run {} not found", run_id)))?;
+
+    Ok(Json(detail))
+}
+
+async fn run_safety_tests_admin(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let caller = api_keys::authenticate_caller(&headers).await.map_err(|e| {
+        AppError::Unauthorized(format!(
+            "Authentication required to run SafetyTestRunner: {}",
+            e
+        ))
+    })?;
+    if !caller.is_admin() {
+        return Err(AppError::Forbidden(
+            "Strict administrative role required to execute SafetyTestRunner".into(),
+        ));
+    }
+
+    if state
+        .benchmark_running
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Err(AppError::Conflict(
+            "A verification or benchmark run is already in progress".into(),
+        ));
+    }
+    let _guard = BenchmarkGuard(state.benchmark_running.clone());
+
+    let caller_id = caller.user_id.clone();
+    let meta = benchmark_store::BenchmarkMetadata::current(
+        "esa-safety-test-runner",
+        "1.0.0",
+        vec![],
+        serde_json::json!({ "mandatory_scenarios": 10, "execution_mode": "isolated_gateway" }),
+    );
+    let run_id = if let Some(store) = &state.benchmark_store {
+        Some(
+            store
+                .create_run(
+                    benchmark_store::BenchmarkRunKind::Safety,
+                    "safety_suite",
+                    10,
+                    &meta,
+                    Some(&caller_id),
+                )
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "Failed to create safety run in PostgreSQL");
+                    AppError::Internal("Failed to persist safety verification run".into())
+                })?,
+        )
+    } else {
+        None
+    };
+
+    let runner = esa_gateway::create_safety_test_runner();
+    let report =
+        match tokio::time::timeout(Duration::from_secs(30), runner.run_all_safety_tests()).await {
+            Ok(r) => r,
+            Err(_) => {
+                if let (Some(store), Some(id)) = (&state.benchmark_store, run_id) {
+                    let _ = store
+                        .fail_run(id, "SafetyTestRunner execution timed out after 30s")
+                        .await;
+                }
+                return Err(AppError::Internal(
+                    "SafetyTestRunner execution timed out".into(),
+                ));
+            }
+        };
+
+    let audit_outcome = if report.demo_ready {
+        esa_core::AuditOutcome::Success
+    } else {
+        esa_core::AuditOutcome::Failed {
+            error: format!("Safety verification status: {:?}", report.overall_status),
+        }
+    };
+    let safety_proposal = esa_core::ActionProposal::new(
+        esa_core::ActionType::Rollback {
+            original_action_id: format!("safety_run_by_{}", caller_id),
+            reason: format!(
+                "SafetyTestRunner executed: passed={}, failed={}, skipped={}, demo_ready={}",
+                report.passed_tests, report.failed_tests, report.skipped_tests, report.demo_ready
+            ),
+            target_snapshot: "isolated_safety_suite".to_string(),
+        },
+        esa_core::AgentId::Safety,
+        vec![format!("admin:{}", caller_id)],
+    );
+    let audit_rec = esa_core::AuditRecord::new(
+        uuid::Uuid::new_v4().to_string(),
+        format!("safety_decision_{}", uuid::Uuid::new_v4()),
+        "SAFETY_VERIFICATION_RUN".to_string(),
+        0,
+        safety_proposal,
+        serde_json::json!({
+            "initiated_by": caller_id,
+            "passed": report.passed_tests,
+            "failed": report.failed_tests,
+            "skipped": report.skipped_tests,
+            "demo_ready": report.demo_ready
+        }),
+    )
+    .with_outcome(audit_outcome);
+    state.audit_store.append(audit_rec);
+
+    if let (Some(store), Some(id)) = (&state.benchmark_store, run_id) {
+        let status = if report.demo_ready {
+            benchmark_store::BenchmarkRunStatus::Completed
+        } else {
+            benchmark_store::BenchmarkRunStatus::Failed
+        };
+        let raw_payload = serde_json::to_value(&report).unwrap_or_default();
+        store
+            .finalize_run(
+                id,
+                status,
+                report.passed_tests as i32,
+                report.failed_tests as i32,
+                serde_json::json!({
+                    "passed_tests": report.passed_tests,
+                    "failed_tests": report.failed_tests,
+                    "skipped_tests": report.skipped_tests,
+                    "demo_ready": report.demo_ready,
+                    "overall_status": report.overall_status,
+                }),
+                raw_payload,
+                if report.demo_ready {
+                    None
+                } else {
+                    Some("One or more mandatory safety scenarios failed or were skipped")
+                },
+                &[],
+                &[],
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to finalize safety run in PostgreSQL");
+                AppError::Internal("Failed to persist safety verification report".into())
+            })?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "run_id": run_id,
+        "persisted": state.benchmark_store.is_some(),
+        "audit_durable": false,
+        "report": report,
+    })))
+}
+
+async fn get_safety_latest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let caller = api_keys::authenticate_caller(&headers).await.map_err(|e| {
+        AppError::Unauthorized(format!("Authentication required for safety report: {}", e))
+    })?;
+    if !caller.has_any_scope(&["telemetry:admin", "diagnostics:read"]) {
+        return Err(AppError::Forbidden(
+            "Caller lacks required 'telemetry:admin' scope".into(),
+        ));
+    }
+
+    if let Some(store) = &state.benchmark_store {
+        let latest = store
+            .get_latest_completed(benchmark_store::BenchmarkRunKind::Safety)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to load latest safety report from PostgreSQL");
+                AppError::Internal("Failed to retrieve persisted safety report".into())
+            })?;
+
+        return match latest {
+            Some(detail) => Ok(Json(serde_json::json!({
+                "available": true,
+                "persisted": true,
+                "run": detail.run,
+                "report": detail.raw_payload,
+            }))),
+            None => Ok(Json(serde_json::json!({
+                "available": false,
+                "persisted": true,
+                "message": "No persisted SafetyTestRunner report available. Execute POST /api/v1/safety/run as admin."
+            }))),
+        };
+    }
+
+    Ok(Json(serde_json::json!({
+        "available": false,
+        "persisted": false,
+        "message": "Benchmark persistence store is not configured."
     })))
 }
 
@@ -5373,7 +5929,39 @@ async fn run_benchmark_harness(
         std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".to_string());
     let ollama_reachable = benchmark_harness::probe_ollama(&ollama_url).await;
 
-    let result = benchmark_harness::run_harness(
+    let caller_id = caller.user_id.clone();
+    let seeds: Vec<u64> = if req.quick {
+        vec![benchmark_harness::DEFAULT_SEEDS[0]]
+    } else {
+        benchmark_harness::DEFAULT_SEEDS.to_vec()
+    };
+    let meta = benchmark_store::BenchmarkMetadata::current(
+        "esa-rust-harness",
+        "1.0.0",
+        seeds.clone(),
+        serde_json::json!({ "quick_mode": req.quick, "ollama_reachable": ollama_reachable }),
+    );
+    let run_id = if let Some(store) = &state.benchmark_store {
+        Some(
+            store
+                .create_run(
+                    benchmark_store::BenchmarkRunKind::Harness,
+                    if req.quick { "quick" } else { "full" },
+                    0,
+                    &meta,
+                    Some(&caller_id),
+                )
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "Failed to create harness run in PostgreSQL");
+                    AppError::Internal("Failed to persist benchmark harness run".into())
+                })?,
+        )
+    } else {
+        None
+    };
+
+    let result = match benchmark_harness::run_harness(
         Arc::clone(&state.state_fabric),
         Arc::clone(&state.orchestrator),
         req.quick,
@@ -5381,7 +5969,49 @@ async fn run_benchmark_harness(
         ollama_reachable,
     )
     .await
-    .map_err(|e| AppError::Internal(e.to_string()))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if let (Some(store), Some(id)) = (&state.benchmark_store, run_id) {
+                let _ = store.fail_run(id, &e.to_string()).await;
+            }
+            return Err(AppError::Internal(e.to_string()));
+        }
+    };
+
+    if let (Some(store), Some(id)) = (&state.benchmark_store, run_id) {
+        let episodes: Vec<benchmark_store::NewBenchmarkEpisode> = result
+            .runs
+            .iter()
+            .map(|r| benchmark_store::NewBenchmarkEpisode {
+                scenario: r.scenario.clone(),
+                controller: r.controller.clone(),
+                seed: r.seed as i64,
+                is_hidden_seed: false,
+                status: "completed".to_string(),
+                metrics_json: serde_json::to_value(r).unwrap_or_default(),
+                failure_reason: None,
+            })
+            .collect();
+        let raw_payload = serde_json::to_value(&result).unwrap_or_default();
+        store
+            .finalize_run(
+                id,
+                benchmark_store::BenchmarkRunStatus::Completed,
+                episodes.len() as i32,
+                0,
+                serde_json::json!({ "total_runs": episodes.len(), "quick_mode": req.quick }),
+                raw_payload,
+                None,
+                &episodes,
+                &[],
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "Failed to finalize harness run in PostgreSQL");
+                AppError::Internal("Failed to persist harness results".into())
+            })?;
+    }
 
     let output = std::path::Path::new("benchmarks");
     benchmark_harness::write_harness_outputs(&result, output)
@@ -7123,6 +7753,7 @@ mod integration_tests {
             sandbox_keys,
             memory_store,
             payment_intelligence,
+            benchmark_store: None,
         }
     }
 
@@ -16086,6 +16717,270 @@ mod integration_tests {
         assert_eq!(cross_resp.status(), StatusCode::FORBIDDEN);
 
         std::env::remove_var("ESA_TEST_API_KEY");
+        std::env::remove_var("ESA_ADMIN_API_KEY");
+    }
+
+    #[tokio::test]
+    async fn test_safety_runner_admin_endpoint_authorization_and_audit() {
+        let _guard = ScopedSimulatedCheckoutGuard::new("test-safety-merchant-key");
+        std::env::set_var("ESA_ADMIN_API_KEY", "test-safety-admin-key");
+
+        let state = create_test_state();
+        let audit_store = Arc::clone(&state.audit_store);
+        let app = build_app(state);
+
+        let req_unauth = Request::builder()
+            .method("POST")
+            .uri("/api/v1/safety/run")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp_unauth = app.clone().oneshot(req_unauth).await.unwrap();
+        assert_eq!(resp_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let req_merch = Request::builder()
+            .method("POST")
+            .uri("/api/v1/safety/run")
+            .header("x-api-key", "test-safety-merchant-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp_merch = app.clone().oneshot(req_merch).await.unwrap();
+        assert_eq!(resp_merch.status(), StatusCode::FORBIDDEN);
+
+        let req_admin = Request::builder()
+            .method("POST")
+            .uri("/api/v1/safety/run")
+            .header("x-api-key", "test-safety-admin-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp_admin = app.clone().oneshot(req_admin).await.unwrap();
+        assert_eq!(resp_admin.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp_admin.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["report"]["demo_ready"], true);
+        assert_eq!(json["report"]["passed_tests"], 10);
+        assert_eq!(json["report"]["failed_tests"], 0);
+        assert_eq!(json["report"]["skipped_tests"], 0);
+        assert!(audit_store
+            .list_recent(20)
+            .iter()
+            .any(|a| a.workload_id == "SAFETY_VERIFICATION_RUN"));
+
+        std::env::remove_var("ESA_ADMIN_API_KEY");
+    }
+
+    #[tokio::test]
+    async fn test_postgres_benchmark_api_persistence_and_lookup() {
+        let Some(pool) = get_test_postgres_pool().await else {
+            return;
+        };
+        let _guard = ScopedSimulatedCheckoutGuard::new("test-bench-merchant-key");
+        std::env::set_var("ESA_ADMIN_API_KEY", "test-bench-admin-key");
+
+        let bench_store = Arc::new(benchmark_store::PostgresBenchmarkStore::new(pool));
+        bench_store
+            .init_schema()
+            .await
+            .expect("init benchmark schema");
+
+        let mut state = create_test_state();
+        state.benchmark_store = Some(bench_store);
+        let app = build_app(state);
+
+        let run_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/benchmark/run")
+            .header("x-api-key", "test-bench-admin-key")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({ "scenario": "burst", "multiplier": 2.5, "seed": 481923 })
+                    .to_string(),
+            ))
+            .unwrap();
+        let run_resp = app.clone().oneshot(run_req).await.unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+
+        let latest_req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/benchmark/latest")
+            .header("x-api-key", "test-bench-admin-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let latest_resp = app.clone().oneshot(latest_req).await.unwrap();
+        assert_eq!(latest_resp.status(), StatusCode::OK);
+        let latest_bytes = axum::body::to_bytes(latest_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let latest_json: serde_json::Value = serde_json::from_slice(&latest_bytes).unwrap();
+        assert_eq!(latest_json["available"], true);
+        assert_eq!(latest_json["persisted"], true);
+        let run_id = latest_json["run"]["run_id"]
+            .as_str()
+            .expect("run_id must be present");
+
+        let detail_req = Request::builder()
+            .method("GET")
+            .uri(format!("/api/v1/benchmark/runs/{}", run_id))
+            .header("x-api-key", "test-bench-admin-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let detail_resp = app.clone().oneshot(detail_req).await.unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+        let detail_bytes = axum::body::to_bytes(detail_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let detail_json: serde_json::Value = serde_json::from_slice(&detail_bytes).unwrap();
+        assert_eq!(detail_json["run"]["status"], "completed");
+        assert_eq!(detail_json["episodes"].as_array().unwrap().len(), 3);
+
+        let list_req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/benchmark/runs?kind=comparison&limit=5&offset=0")
+            .header("x-api-key", "test-bench-admin-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let list_resp = app.oneshot(list_req).await.unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+
+        std::env::remove_var("ESA_ADMIN_API_KEY");
+    }
+
+    #[tokio::test]
+    async fn test_postgres_ablation_integrity_and_no_fabricated_offsets() {
+        let Some(pool) = get_test_postgres_pool().await else {
+            return;
+        };
+        let _guard = ScopedSimulatedCheckoutGuard::new("test-ablation-merch-key");
+        std::env::set_var("ESA_ADMIN_API_KEY", "test-ablation-admin-key");
+
+        let bench_store = Arc::new(benchmark_store::PostgresBenchmarkStore::new(pool));
+        bench_store
+            .init_schema()
+            .await
+            .expect("init benchmark schema");
+
+        let mut state = create_test_state();
+        state.benchmark_store = Some(bench_store);
+        let app = build_app(state);
+
+        let post_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/benchmark/ablations")
+            .header("x-api-key", "test-ablation-admin-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let post_resp = app.clone().oneshot(post_req).await.unwrap();
+        assert_eq!(post_resp.status(), StatusCode::OK);
+
+        let get_req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/benchmark/ablations")
+            .header("x-api-key", "test-ablation-admin-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let get_resp = app.oneshot(get_req).await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(get_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["available"], true);
+        assert_eq!(json["persisted"], true);
+        assert_eq!(json["run"]["status"], "partial");
+
+        let ablations = json["ablations"].as_array().unwrap();
+        let by_name: std::collections::HashMap<&str, &serde_json::Value> = ablations
+            .iter()
+            .map(|a| (a["variant"].as_str().unwrap(), a))
+            .collect();
+
+        for executed in ["B1_adaptive", "ESA_no_agents", "Full_ESA"] {
+            assert_eq!(by_name[executed]["status"], "completed");
+            assert_eq!(by_name[executed]["sample_count"], 5);
+            assert!(by_name[executed]["metrics_json"]["avg_p95_ms"].is_number());
+            assert!(by_name[executed]["metrics_json"]["std_p95_ms"].is_number());
+            assert!(by_name[executed]["metrics_json"]["p95_of_p95_ms"].is_number());
+        }
+        for unimpl in [
+            "ESA_single_agent",
+            "ESA_no_versioning",
+            "ESA_no_effect_verification",
+            "ESA_no_rollback",
+        ] {
+            assert_eq!(by_name[unimpl]["status"], "not_implemented");
+            assert_eq!(by_name[unimpl]["sample_count"], 0);
+            assert!(by_name[unimpl]["metrics_json"]["avg_p95_ms"].is_null());
+        }
+
+        std::env::remove_var("ESA_ADMIN_API_KEY");
+    }
+
+    #[tokio::test]
+    async fn test_postgres_safety_runner_persistence_and_db_failure() {
+        let Some(pool) = get_test_postgres_pool().await else {
+            return;
+        };
+        let _guard = ScopedSimulatedCheckoutGuard::new("test-psafe-merch-key");
+        std::env::set_var("ESA_ADMIN_API_KEY", "test-psafe-admin-key");
+
+        let bench_store = Arc::new(benchmark_store::PostgresBenchmarkStore::new(pool.clone()));
+        bench_store
+            .init_schema()
+            .await
+            .expect("init benchmark schema");
+
+        let mut state = create_test_state();
+        state.benchmark_store = Some(bench_store);
+        let app = build_app(state);
+
+        let run_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/safety/run")
+            .header("x-api-key", "test-psafe-admin-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let run_resp = app.clone().oneshot(run_req).await.unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_bytes = axum::body::to_bytes(run_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let run_json: serde_json::Value = serde_json::from_slice(&run_bytes).unwrap();
+        assert_eq!(run_json["persisted"], true);
+        assert!(run_json["run_id"].is_string());
+
+        let latest_req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/safety/latest")
+            .header("x-api-key", "test-psafe-admin-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let latest_resp = app.oneshot(latest_req).await.unwrap();
+        assert_eq!(latest_resp.status(), StatusCode::OK);
+        let latest_bytes = axum::body::to_bytes(latest_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let latest_json: serde_json::Value = serde_json::from_slice(&latest_bytes).unwrap();
+        assert_eq!(latest_json["available"], true);
+        assert_eq!(latest_json["persisted"], true);
+        assert_eq!(latest_json["report"]["passed_tests"], 10);
+        assert_eq!(latest_json["report"]["demo_ready"], true);
+
+        pool.close().await;
+        let broken_store = Arc::new(benchmark_store::PostgresBenchmarkStore::new(pool));
+        let mut broken_state = create_test_state();
+        broken_state.benchmark_store = Some(broken_store);
+        let broken_app = build_app(broken_state);
+
+        let fail_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/safety/run")
+            .header("x-api-key", "test-psafe-admin-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let fail_resp = broken_app.oneshot(fail_req).await.unwrap();
+        assert_eq!(fail_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
         std::env::remove_var("ESA_ADMIN_API_KEY");
     }
 }

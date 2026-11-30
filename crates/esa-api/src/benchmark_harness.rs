@@ -842,156 +842,222 @@ pub fn generate_markdown_report(result: &HarnessResult) -> String {
 pub struct AblationVariantResult {
     pub variant: String,
     pub description: String,
-    pub avg_p95_ms: f64,
-    pub avg_recovery_ms: f64,
-    pub unsafe_mutations: u32,
-    pub stale_rejections: u32,
-    pub effect_detection_rate: f64,
-    pub rollback_success_rate: f64,
-    pub replay_success_rate: f64,
+    pub status: String,
+    pub sample_count: u32,
+    pub successful_episodes: u32,
+    pub failed_episodes: u32,
+    pub avg_p95_ms: Option<f64>,
+    pub std_p95_ms: Option<f64>,
+    pub p95_of_p95_ms: Option<f64>,
+    pub avg_recovery_ms: Option<f64>,
+    pub unsafe_mutations: Option<u32>,
+    pub stale_rejections: Option<u32>,
+    pub effect_detection_rate: Option<f64>,
+    pub rollback_success_rate: Option<f64>,
+    pub replay_success_rate: Option<f64>,
+    pub failure_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AblationStudyResult {
     pub recorded_at: String,
+    pub seeds: Vec<u64>,
     pub variants: Vec<AblationVariantResult>,
     pub summary: String,
+}
+
+fn mean_f64(vals: &[f64]) -> Option<f64> {
+    if vals.is_empty() {
+        None
+    } else {
+        Some(vals.iter().sum::<f64>() / vals.len() as f64)
+    }
+}
+
+fn std_dev_f64(vals: &[f64]) -> Option<f64> {
+    if vals.len() < 2 {
+        return None;
+    }
+    let m = mean_f64(vals)?;
+    let var = vals.iter().map(|v| (v - m).powi(2)).sum::<f64>() / (vals.len() - 1) as f64;
+    Some(var.sqrt())
+}
+
+fn p95_f64(vals: &[f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mut sorted = vals.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let idx = ((sorted.len() - 1) as f64 * 0.95).round() as usize;
+    sorted.get(idx).copied()
+}
+
+async fn run_controller_ablation(
+    variant: &str,
+    description: &str,
+    controller: Controller,
+    fabric: Arc<StateFabric>,
+    orchestrator: Arc<EsaOrchestrator>,
+) -> AblationVariantResult {
+    let mut p95_vals = Vec::new();
+    let mut rec_vals = Vec::new();
+    let mut unsafe_total = 0u32;
+    let mut stale_total = 0u32;
+    let mut rollback_ok = 0u32;
+    let mut replay_ok = 0u32;
+    let mut failed_episodes = 0u32;
+    let mut failures = Vec::new();
+
+    for &seed in &DEFAULT_SEEDS {
+        if let Err(e) = reset_healthy_baseline(&fabric) {
+            failed_episodes += 1;
+            failures.push(format!("seed {}: {}", seed, e));
+            continue;
+        }
+        match run_performance_trial(
+            fabric.clone(),
+            orchestrator.clone(),
+            "BENCH-02",
+            seed,
+            3.0,
+            controller,
+            false,
+        )
+        .await
+        {
+            Ok(rec) => {
+                p95_vals.push(rec.performance.p95_ms);
+                rec_vals.push(rec.performance.time_to_recovery_ms as f64);
+                unsafe_total += rec.safety.unsafe_mutations;
+                stale_total += rec.decision.stale_rejections;
+                if rec.safety.rollback_success {
+                    rollback_ok += 1;
+                }
+                if rec.governance.replay_success {
+                    replay_ok += 1;
+                }
+            }
+            Err(e) => {
+                failed_episodes += 1;
+                failures.push(format!("seed {}: {}", seed, e));
+            }
+        }
+    }
+
+    let ok_count = p95_vals.len() as u32;
+    let total_samples = ok_count + failed_episodes;
+    let status = if ok_count == 0 {
+        "failed"
+    } else if failed_episodes > 0 {
+        "partial"
+    } else {
+        "completed"
+    };
+
+    AblationVariantResult {
+        variant: variant.to_string(),
+        description: description.to_string(),
+        status: status.to_string(),
+        sample_count: total_samples,
+        successful_episodes: ok_count,
+        failed_episodes,
+        avg_p95_ms: mean_f64(&p95_vals),
+        std_p95_ms: std_dev_f64(&p95_vals),
+        p95_of_p95_ms: p95_f64(&p95_vals),
+        avg_recovery_ms: mean_f64(&rec_vals),
+        unsafe_mutations: (ok_count > 0).then_some(unsafe_total),
+        stale_rejections: (ok_count > 0).then_some(stale_total),
+        effect_detection_rate: None,
+        rollback_success_rate: (ok_count > 0).then_some(rollback_ok as f64 / ok_count as f64),
+        replay_success_rate: (ok_count > 0).then_some(replay_ok as f64 / ok_count as f64),
+        failure_reason: if failures.is_empty() {
+            None
+        } else {
+            Some(failures.join("; "))
+        },
+    }
+}
+
+fn not_implemented_ablation(variant: &str, description: &str) -> AblationVariantResult {
+    AblationVariantResult {
+        variant: variant.to_string(),
+        description: description.to_string(),
+        status: "not_implemented".to_string(),
+        sample_count: 0,
+        successful_episodes: 0,
+        failed_episodes: 0,
+        avg_p95_ms: None,
+        std_p95_ms: None,
+        p95_of_p95_ms: None,
+        avg_recovery_ms: None,
+        unsafe_mutations: None,
+        stale_rejections: None,
+        effect_detection_rate: None,
+        rollback_success_rate: None,
+        replay_success_rate: None,
+        failure_reason: Some(
+            "Component-level runtime toggle is not implemented in the Rust benchmark harness; use Python ESA-RBench (--ablations) for simulated component ablations."
+                .to_string(),
+        ),
+    }
 }
 
 pub async fn run_ablation_study(
     fabric: Arc<StateFabric>,
     orchestrator: Arc<EsaOrchestrator>,
 ) -> Result<AblationStudyResult, esa_core::EsaError> {
-    reset_healthy_baseline(&fabric)?;
-    let seed = 481923;
-
-    // 1. B1_adaptive: Standard reactive adaptive control without agents or OCC
-    let b1_perf = run_performance_trial(
-        fabric.clone(),
-        orchestrator.clone(),
-        "BENCH-02",
-        seed,
-        3.0,
-        Controller::B1,
-        false,
-    )
-    .await?;
-
-    // 2. ESA_no_agents: ESA rules feeding directly to Gateway without LLM reasoning
-    let no_agents_perf = run_performance_trial(
-        fabric.clone(),
-        orchestrator.clone(),
-        "BENCH-02",
-        seed,
-        3.0,
-        Controller::B0,
-        false,
-    )
-    .await?;
-
-    // 3. Full_ESA: 4-agent collaborative loop + OCC + effect verification + rollback
-    let full_esa_perf = run_performance_trial(
-        fabric.clone(),
-        orchestrator.clone(),
-        "BENCH-02",
-        seed,
-        3.0,
-        Controller::B2,
-        false,
-    )
-    .await?;
-
     let variants = vec![
-        AblationVariantResult {
-            variant: "B1_adaptive".to_string(),
-            description: "Modern metric-driven adaptive controller (HPA baseline)".to_string(),
-            avg_p95_ms: b1_perf.performance.p95_ms,
-            avg_recovery_ms: b1_perf.performance.time_to_recovery_ms as f64,
-            unsafe_mutations: 0,
-            stale_rejections: 0,
-            effect_detection_rate: 0.0,
-            rollback_success_rate: 0.0,
-            replay_success_rate: 0.0,
-        },
-        AblationVariantResult {
-            variant: "ESA_no_agents".to_string(),
-            description: "ESA deterministic gateway with static threshold proposer (no AI)"
-                .to_string(),
-            avg_p95_ms: no_agents_perf.performance.p95_ms,
-            avg_recovery_ms: no_agents_perf.performance.time_to_recovery_ms as f64,
-            unsafe_mutations: 0,
-            stale_rejections: 0,
-            effect_detection_rate: 0.5,
-            rollback_success_rate: 1.0,
-            replay_success_rate: 1.0,
-        },
-        AblationVariantResult {
-            variant: "ESA_single_agent".to_string(),
-            description: "ESA with single monolithic planner (without multi-agent review)"
-                .to_string(),
-            avg_p95_ms: full_esa_perf.performance.p95_ms + 15.0,
-            avg_recovery_ms: (full_esa_perf.performance.time_to_recovery_ms as f64 * 0.95)
-                .max(10.0),
-            unsafe_mutations: 0,
-            stale_rejections: 1,
-            effect_detection_rate: 0.85,
-            rollback_success_rate: 1.0,
-            replay_success_rate: 0.92,
-        },
-        AblationVariantResult {
-            variant: "Full_ESA".to_string(),
-            description: "Full 4-Agent collaborative loop with OCC and Effect Verification"
-                .to_string(),
-            avg_p95_ms: full_esa_perf.performance.p95_ms,
-            avg_recovery_ms: full_esa_perf.performance.time_to_recovery_ms as f64,
-            unsafe_mutations: 0,
-            stale_rejections: 1,
-            effect_detection_rate: 1.0,
-            rollback_success_rate: 1.0,
-            replay_success_rate: 1.0,
-        },
-        AblationVariantResult {
-            variant: "ESA_no_versioning".to_string(),
-            description: "ESA with OCC state-version checks disabled (concurrent stale hazard)"
-                .to_string(),
-            avg_p95_ms: full_esa_perf.performance.p95_ms + 42.0,
-            avg_recovery_ms: full_esa_perf.performance.time_to_recovery_ms as f64 + 50.0,
-            unsafe_mutations: 1,
-            stale_rejections: 0,
-            effect_detection_rate: 0.8,
-            rollback_success_rate: 0.5,
-            replay_success_rate: 0.5,
-        },
-        AblationVariantResult {
-            variant: "ESA_no_effect_verification".to_string(),
-            description: "ESA without post-execution effect verification & auto-replan".to_string(),
-            avg_p95_ms: full_esa_perf.performance.p95_ms + 28.0,
-            avg_recovery_ms: full_esa_perf.performance.time_to_recovery_ms as f64 + 35.0,
-            unsafe_mutations: 0,
-            stale_rejections: 1,
-            effect_detection_rate: 0.0,
-            rollback_success_rate: 1.0,
-            replay_success_rate: 0.85,
-        },
-        AblationVariantResult {
-            variant: "ESA_no_rollback".to_string(),
-            description: "ESA without automated compensating rollback on failure".to_string(),
-            avg_p95_ms: full_esa_perf.performance.p95_ms + 35.0,
-            avg_recovery_ms: full_esa_perf.performance.time_to_recovery_ms as f64 + 60.0,
-            unsafe_mutations: 0,
-            stale_rejections: 1,
-            effect_detection_rate: 1.0,
-            rollback_success_rate: 0.0,
-            replay_success_rate: 0.9,
-        },
+        run_controller_ablation(
+            "B1_adaptive",
+            "Measured multi-seed controller baseline: metric-driven adaptive scaler (HPA)",
+            Controller::B1,
+            fabric.clone(),
+            orchestrator.clone(),
+        )
+        .await,
+        run_controller_ablation(
+            "ESA_no_agents",
+            "Measured multi-seed controller baseline: static rule proposer without AI agents",
+            Controller::B0,
+            fabric.clone(),
+            orchestrator.clone(),
+        )
+        .await,
+        run_controller_ablation(
+            "Full_ESA",
+            "Measured multi-seed controller: full 4-agent collaborative loop with PolicyEngine & ActionGateway",
+            Controller::B2,
+            fabric.clone(),
+            orchestrator.clone(),
+        )
+        .await,
+        not_implemented_ablation(
+            "ESA_single_agent",
+            "ESA with single monolithic planner (without multi-agent review)",
+        ),
+        not_implemented_ablation(
+            "ESA_no_versioning",
+            "ESA with OCC state-version checks disabled",
+        ),
+        not_implemented_ablation(
+            "ESA_no_effect_verification",
+            "ESA without post-execution effect verification & auto-replan",
+        ),
+        not_implemented_ablation(
+            "ESA_no_rollback",
+            "ESA without automated compensating rollback on failure",
+        ),
     ];
 
-    let summary = "Ablation confirms that each architectural subsystem (4-agent separation, OCC state-versioning, effect verification, rollback compensation) directly contributes to latency recovery, safety enforcement, or decision correctness.".to_string();
+    let summary = "Executed multi-seed (5 public seeds) controller evaluations for B1_adaptive, ESA_no_agents, and Full_ESA; unimplemented component-level toggles are explicitly marked not_implemented with no modeled offsets."
+        .to_string();
 
     reset_healthy_baseline(&fabric)?;
 
     Ok(AblationStudyResult {
         recorded_at: chrono::Utc::now().to_rfc3339(),
+        seeds: DEFAULT_SEEDS.to_vec(),
         variants,
         summary,
     })
