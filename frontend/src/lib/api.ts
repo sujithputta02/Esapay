@@ -278,6 +278,40 @@ export class ApiClient {
       : `?limit=${limit}`;
     return this.get<any>(`/api/v1/intelligence/memory/recent${qs}`);
   }
+
+  // Phase 5.2a: Persisted Benchmarks, Ablations & Safety Verification
+  async getLatestBenchmark(): Promise<any> {
+    return this.get<any>('/api/v1/benchmark/latest');
+  }
+
+  async getBenchmarkRuns(limit = 20, offset = 0, kind?: string): Promise<any> {
+    const kindParam = kind ? `&kind=${encodeURIComponent(kind)}` : '';
+    return this.get<any>(`/api/v1/benchmark/runs?limit=${limit}&offset=${offset}${kindParam}`);
+  }
+
+  async getBenchmarkRun(runId: string): Promise<any> {
+    return this.get<any>(`/api/v1/benchmark/runs/${encodeURIComponent(runId)}`);
+  }
+
+  async runBenchmark(params: { scenario?: string; multiplier?: number; seed?: number } = {}): Promise<any> {
+    return this.post<any>('/api/v1/benchmark/run', params);
+  }
+
+  async getBenchmarkAblations(): Promise<any> {
+    return this.get<any>('/api/v1/benchmark/ablations');
+  }
+
+  async runBenchmarkAblations(): Promise<any> {
+    return this.post<any>('/api/v1/benchmark/ablations', {});
+  }
+
+  async getLatestSafetyReport(): Promise<any> {
+    return this.get<any>('/api/v1/safety/latest');
+  }
+
+  async runSafetyTests(): Promise<any> {
+    return this.post<any>('/api/v1/safety/run', {});
+  }
 }
 
 export const apiClient = new ApiClient();

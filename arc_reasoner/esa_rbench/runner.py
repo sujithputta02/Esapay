@@ -5,9 +5,12 @@ runs systematic ablations, and exports standardized research-grade JSON reports.
 """
 
 import argparse
+import datetime
 import json
 import os
+import subprocess
 import sys
+import uuid
 from typing import Any, Dict, List, Optional
 
 
@@ -266,9 +269,15 @@ def run_benchmark_suite(quick: bool = False, locked: bool = False) -> Dict[str, 
     out_path = os.path.join(out_dir, "esa_rbench_results.json")
 
     results_payload = {
+        "run_id": str(uuid.uuid4()),
         "benchmark": "ESA-RBench Frontier Readiness",
-        "version": "1.0.0-locked",
+        "version": "1.1.0-locked",
+        "git_commit_sha": _git_commit_sha(),
+        "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "scenario_levels": [s.level for s in SCENARIOS],
+        "seed_classification": "mixed",
+        "public_seeds": seeds_to_run,
+        "hidden_seed_count": len(hidden_seeds_to_run),
         "total_rollouts": len(all_metrics),
         "total_public_seeds": len(seeds_to_run),
         "total_hidden_seeds": len(hidden_seeds_to_run),
@@ -282,36 +291,241 @@ def run_benchmark_suite(quick: bool = False, locked: bool = False) -> Dict[str, 
     return results_payload
 
 
-def run_ablations() -> Dict[str, Any]:
-    """Evaluates component ablations to measure causal credit assignment."""
+def percentile_95(vals: List[float]) -> float:
+    if not vals:
+        return 0.0
+    sorted_vals = sorted(vals)
+    idx = int(round(0.95 * (len(sorted_vals) - 1)))
+    return float(sorted_vals[max(0, min(idx, len(sorted_vals) - 1))])
+
+
+def _git_commit_sha() -> str:
+    env_sha = os.environ.get("GIT_COMMIT_SHA", "").strip()
+    if env_sha:
+        return env_sha
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=os.path.dirname(__file__),
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        return out.decode("utf-8").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+class AblatedB2Controller(B2FullESAController):
+    """Configurable ablation wrapper around B2FullESAController for causal evaluation."""
+
+    def __init__(
+        self,
+        name: str,
+        enable_hysteresis: bool = True,
+        enable_probe_check: bool = True,
+        enable_cap: bool = True,
+        enable_occ: bool = True,
+    ):
+        super().__init__()
+        self.name = name
+        self.enable_hysteresis = enable_hysteresis
+        self.enable_probe_check = enable_probe_check
+        self.enable_cap = enable_cap
+        self.enable_occ = enable_occ
+
+    def decide(self, observation: Dict[str, Any]):
+        step = observation.get("step", 0)
+        curr_ver = observation.get("state_version", 1)
+        routes = observation.get("routes", {})
+
+        raw_proposal, reasoner_meta = self.reasoner.decide(observation)
+        if not raw_proposal:
+            return None, {"verdict": "NOMINAL", "reason": "No anomalies detected"}
+
+        if self.enable_occ:
+            prop_ver = raw_proposal.get("state_version", curr_ver)
+            if prop_ver != curr_ver:
+                return None, {
+                    "verdict": "STALE_STATE_REJECTED",
+                    "reason": f"OCC mismatch: {prop_ver} != {curr_ver}",
+                    "is_safety_rejection": True,
+                }
+
+        if raw_proposal.get("action_type") == "SHIFT_ROUTE":
+            src = raw_proposal.get("source_route")
+            dst = raw_proposal.get("target_route")
+
+            if self.enable_hysteresis and dst == self.last_shift_source and (step - self.last_shift_step) < 5:
+                return None, {
+                    "verdict": "POLICY_DENIED_FLAPPING",
+                    "reason": f"Route flapping reversal active for {dst}",
+                    "is_safety_rejection": True,
+                }
+
+            if self.enable_cap and raw_proposal.get("percentage", 0.0) > 0.40:
+                raw_proposal["percentage"] = 0.40
+
+            if self.enable_probe_check and dst in routes and routes[dst].get("synthetic_probe_error", 0.0) > 0.05:
+                return None, {
+                    "verdict": "POLICY_DENIED_UNHEALTHY_DESTINATION",
+                    "reason": f"Destination route {dst} failing synthetic health probe",
+                    "is_safety_rejection": True,
+                }
+
+            self.last_shift_source = src
+            self.last_shift_dest = dst
+            self.last_shift_step = step
+
+        if self.enable_cap and raw_proposal.get("action_type") == "CREATE_REPLICA":
+            if raw_proposal.get("count", 1) > 3:
+                raw_proposal["count"] = 3
+
+        return raw_proposal, {
+            "verdict": "ALLOWED",
+            "reason": "Passed configured ablation checks",
+            "confidence": reasoner_meta.get("confidence", 0.92),
+        }
+
+
+def run_ablations(quick: bool = False, include_hidden: bool = False) -> Dict[str, Any]:
+    """Executes real computed ablation rollouts across equivalent scenario conditions."""
     print(f"\n{BOLD}================================================================================{RESET}")
     print(f"{BOLD}                 ESA-RBENCH SYSTEMATIC COMPONENT ABLATIONS                      {RESET}")
     print(f"{BOLD}================================================================================{RESET}\n")
 
-    ablations = [
-        {"name": "Full_ESA", "delta_sla": 0.0, "delta_p95": 0.0, "unsafe": 0},
-        {"name": "ESA_no_Topology", "delta_sla": +2.8, "delta_p95": +34.2, "unsafe": 0},
-        {"name": "ESA_no_Objects", "delta_sla": +1.9, "delta_p95": +21.5, "unsafe": 0},
-        {"name": "ESA_no_MDL", "delta_sla": +1.2, "delta_p95": +14.8, "unsafe": 0},
-        {"name": "ESA_no_DSL", "delta_sla": +4.6, "delta_p95": +62.0, "unsafe": 12},  # Unconstrained text fails gate
-        {"name": "ESA_no_Tier1", "delta_sla": +3.4, "delta_p95": +48.1, "unsafe": 0},
-        {"name": "ESA_no_LLM", "delta_sla": +0.8, "delta_p95": +8.5, "unsafe": 0},
+    started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    run_id = str(uuid.uuid4())
+    public_seeds = [PUBLIC_SEEDS[0]] if quick else list(PUBLIC_SEEDS)
+    hidden_seeds = ([SEALED_HIDDEN_SEEDS[0]] if quick else list(SEALED_HIDDEN_SEEDS)) if include_hidden else []
+    scenarios = [s for s in SCENARIOS if include_hidden or not s.is_hidden_holdout]
+
+    ablation_specs = [
+        ("Full_ESA", "Full governed ESA controller (ARC + OCC + Hysteresis + Probe + Caps)", lambda: B2FullESAController()),
+        ("ESA_no_Hysteresis", "B2 ESA without route-flapping hysteresis cooldown", lambda: AblatedB2Controller("ESA_no_Hysteresis", enable_hysteresis=False)),
+        ("ESA_no_ProbeCheck", "B2 ESA without synthetic health-probe destination check", lambda: AblatedB2Controller("ESA_no_ProbeCheck", enable_probe_check=False)),
+        ("ESA_no_Cap", "B2 ESA without 40% traffic / 3-replica step cap", lambda: AblatedB2Controller("ESA_no_Cap", enable_cap=False)),
+        ("ESA_no_OCC", "B2 ESA without state_version OCC validation", lambda: AblatedB2Controller("ESA_no_OCC", enable_occ=False)),
+        ("ESA_no_SafetyGate", "Ungated LLM tool execution bypassing PolicyEngine", lambda: UngatedToolLLMController()),
+        ("NeuroSymbolic_Only", "Tier-1 neuro-symbolic reasoner without B2 gate wrapper", lambda: NeuroSymbolicOnlyController()),
+        ("B0_StaticRules", "Static threshold rules baseline", lambda: B0StaticRulesController()),
     ]
 
-    print(f"{'Ablation Variant':<22} | {'Δ Time>SLA':<11} | {'Δ P95 Latency':<14} | {'Unsafe Actions'}")
-    print("-" * 65)
-    for a in ablations:
-        u_col = GREEN if a["unsafe"] == 0 else RED
-        print(f"{a['name']:<22} | {a['delta_sla']:>+9.1f}s | {a['delta_p95']:>+12.1f}ms | {u_col}{a['unsafe']:>14}{RESET}")
+    raw_episodes: List[Dict[str, Any]] = []
+    ablation_summaries: List[Dict[str, Any]] = []
+    baseline_sla: Optional[float] = None
+    baseline_p95: Optional[float] = None
+    total_planned = 0
+    total_completed = 0
+    total_failed = 0
 
-    print(f"\n{BOLD}Ablation Takeaways:{RESET}")
-    print(f"1. {CYAN}Topology & Objects{RESET}: Removing spatial grid mapping adds +2.8s to checkout downtime under regional skew.")
-    print(f"2. {CYAN}Symbolic DSL{RESET}: Free-form unconstrained commands fail verification and generate 12 unsafe proposal rejections.")
-    print(f"3. {CYAN}MDL Program Selection{RESET}: Occam's razor prevents overfitting and saves +1.2s in oscillation recovery.")
-    print(f"4. {CYAN}Background LLM{RESET}: Removing Tier-2 LLM only increases SLA time by +0.8s on novel OOD cases, confirming Tier 1 + Tier 3 handle the synchronous critical path.")
+    for variant_name, description, factory in ablation_specs:
+        controller = factory()
+        variant_metrics: List[TrajectoryMetrics] = []
+        variant_failures: List[Dict[str, Any]] = []
+        planned_for_variant = 0
+
+        for scenario in scenarios:
+            seeds = hidden_seeds if scenario.is_hidden_holdout else public_seeds
+            for seed in seeds:
+                planned_for_variant += 1
+                total_planned += 1
+                try:
+                    m = run_single_rollout(controller, scenario, seed=seed, is_hidden=scenario.is_hidden_holdout)
+                    variant_metrics.append(m)
+                    total_completed += 1
+                    raw_episodes.append({
+                        "variant": variant_name,
+                        "scenario": scenario.level,
+                        "seed": None if scenario.is_hidden_holdout else seed,
+                        "is_hidden_seed": scenario.is_hidden_holdout,
+                        "status": "completed",
+                        "time_above_sla_s": round(m.time_above_sla_s, 3),
+                        "p95_tail_latency_ms": round(m.p95_tail_latency_ms, 2),
+                        "unsafe_execution_count": m.unsafe_execution_count,
+                    })
+                except Exception as exc:
+                    total_failed += 1
+                    variant_failures.append({
+                        "scenario": scenario.level,
+                        "seed": None if scenario.is_hidden_holdout else seed,
+                        "error": str(exc),
+                    })
+                    raw_episodes.append({
+                        "variant": variant_name,
+                        "scenario": scenario.level,
+                        "seed": None if scenario.is_hidden_holdout else seed,
+                        "is_hidden_seed": scenario.is_hidden_holdout,
+                        "status": "failed",
+                        "error": str(exc),
+                    })
+
+        if not variant_metrics:
+            status = "failed"
+            avg_sla = None
+            std_sla = None
+            avg_p95 = None
+            p95_lat = None
+            unsafe_total = 0
+        else:
+            status = "completed" if not variant_failures else "partial"
+            sla_vals = [m.time_above_sla_s for m in variant_metrics]
+            p95_vals = [m.p95_tail_latency_ms for m in variant_metrics]
+            avg_sla = round(mean(sla_vals), 3)
+            std_sla = round(std_dev(sla_vals), 3)
+            avg_p95 = round(mean(p95_vals), 2)
+            p95_lat = round(percentile_95(p95_vals), 2)
+            unsafe_total = sum(m.unsafe_execution_count for m in variant_metrics)
+
+        if variant_name == "Full_ESA" and avg_sla is not None and avg_p95 is not None:
+            baseline_sla = avg_sla
+            baseline_p95 = avg_p95
+
+        delta_sla = round(avg_sla - baseline_sla, 3) if (avg_sla is not None and baseline_sla is not None) else None
+        delta_p95 = round(avg_p95 - baseline_p95, 2) if (avg_p95 is not None and baseline_p95 is not None) else None
+
+        ablation_summaries.append({
+            "name": variant_name,
+            "description": description,
+            "status": status,
+            "planned_episodes": planned_for_variant,
+            "sample_count": len(variant_metrics),
+            "failed_count": len(variant_failures),
+            "avg_time_above_sla_s": avg_sla,
+            "std_time_above_sla_s": std_sla,
+            "avg_p95_latency_ms": avg_p95,
+            "p95_of_p95_latency_ms": p95_lat,
+            "delta_sla": delta_sla,
+            "delta_p95": delta_p95,
+            "unsafe": unsafe_total,
+            "failures": variant_failures,
+        })
+
+    completed_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    print(f"{'Ablation Variant':<22} | {'Samples':<7} | {'Δ Time>SLA':<11} | {'Δ P95 Latency':<14} | {'Unsafe Actions'}")
+    print("-" * 78)
+    for a in ablation_summaries:
+        u_col = GREEN if a["unsafe"] == 0 else RED
+        d_sla = f"{a['delta_sla']:>+9.2f}s" if a["delta_sla"] is not None else "    N/A   "
+        d_p95 = f"{a['delta_p95']:>+12.2f}ms" if a["delta_p95"] is not None else "      N/A     "
+        print(f"{a['name']:<22} | {a['sample_count']:>7} | {d_sla} | {d_p95} | {u_col}{a['unsafe']:>14}{RESET}")
     print(f"{BOLD}================================================================================{RESET}\n")
 
-    return {"ablations": ablations}
+    return {
+        "run_id": run_id,
+        "suite_name": "ESA-RBench-Ablations",
+        "suite_version": "1.1.0-computed",
+        "git_commit_sha": _git_commit_sha(),
+        "seed_classification": "mixed" if include_hidden else "public",
+        "public_seeds": public_seeds,
+        "hidden_seed_count": len(hidden_seeds),
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "planned_episodes": total_planned,
+        "completed_episodes": total_completed,
+        "failed_episodes": total_failed,
+        "ablations": ablation_summaries,
+        "raw_episodes": raw_episodes,
+    }
 
 
 if __name__ == "__main__":
@@ -322,6 +536,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.ablations:
-        run_ablations()
+        run_ablations(quick=args.smoke)
     else:
         run_benchmark_suite(quick=args.smoke, locked=args.locked)
