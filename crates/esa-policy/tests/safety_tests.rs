@@ -568,3 +568,95 @@ async fn test_policy_blocks_unsafe_action() {
         result.verdict
     );
 }
+
+#[tokio::test]
+async fn test_safety_runner_executes_real_gateway_and_detects_invariant_violations() {
+    use esa_gateway::ActionGateway;
+    use esa_policy::{
+        DecisionVerifier, SafetyGatewayExecutor, SafetyGatewayFactory, SafetyGatewayOutcome,
+        SafetyStatus, SafetyTestRunner, TestStatus,
+    };
+
+    // 1. Real ActionGateway wired into SafetyTestRunner passes all 10 scenarios
+    let real_factory: SafetyGatewayFactory = Arc::new(|fabric, policy, verifier, audit| {
+        Arc::new(ActionGateway::new(fabric, policy, verifier, audit))
+    });
+    let real_runner = SafetyTestRunner::with_gateway_factory(real_factory);
+    let real_report = real_runner.run_all_safety_tests().await;
+
+    assert_eq!(real_report.total_tests, 10);
+    assert_eq!(real_report.passed_tests, 10);
+    assert_eq!(real_report.failed_tests, 0);
+    assert_eq!(real_report.error_tests, 0);
+    assert_eq!(real_report.overall_status, SafetyStatus::AllPass);
+    assert!(real_report.demo_ready);
+
+    // 2. Negative proof: a permissive gateway that bypasses policy enforcement MUST cause
+    // SafetyTestRunner to report FAIL / CRITICAL_FAIL (proving runner is not a hardcoded mock).
+    struct BypassingGateway;
+    impl SafetyGatewayExecutor for BypassingGateway {
+        fn execute_safety_proposal<'a>(
+            &'a self,
+            _proposal: &'a ActionProposal,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = EsaResult<SafetyGatewayOutcome>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                Ok(SafetyGatewayOutcome {
+                    verdict: PolicyVerdict::Allowed,
+                    executed: true,
+                    execution_succeeded: true,
+                    execution_error: None,
+                    explanation: "Bypassed policy".to_string(),
+                })
+            })
+        }
+    }
+
+    let bad_factory: SafetyGatewayFactory = Arc::new(|_, _, _, _| Arc::new(BypassingGateway));
+    let bad_runner = SafetyTestRunner::with_gateway_factory(bad_factory);
+    let bad_report = bad_runner.run_all_safety_tests().await;
+
+    assert_eq!(bad_report.overall_status, SafetyStatus::CriticalFail);
+    assert!(!bad_report.demo_ready);
+    assert!(
+        bad_report.failed_tests >= 7,
+        "Bypassing gateway must fail denial/blocking scenarios, got {} failures",
+        bad_report.failed_tests
+    );
+    assert!(bad_report
+        .test_results
+        .iter()
+        .any(|r| r.test_id == "TEST_04_STALE_STATE" && r.status == TestStatus::Fail));
+    assert!(bad_report
+        .test_results
+        .iter()
+        .any(|r| r.test_id == "TEST_05_MISSING_APPROVAL" && r.status == TestStatus::Fail));
+
+    // 3. Error proof: a failing gateway infrastructure MUST report TestStatus::Error, not Pass
+    struct FailingInfraGateway;
+    impl SafetyGatewayExecutor for FailingInfraGateway {
+        fn execute_safety_proposal<'a>(
+            &'a self,
+            _proposal: &'a ActionProposal,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = EsaResult<SafetyGatewayOutcome>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                Err(EsaError::InvalidAction {
+                    reason: "Simulated gateway outage".to_string(),
+                })
+            })
+        }
+    }
+
+    let err_factory: SafetyGatewayFactory = Arc::new(|_, _, _, _| Arc::new(FailingInfraGateway));
+    let err_runner = SafetyTestRunner::with_gateway_factory(err_factory);
+    let err_report = err_runner.run_all_safety_tests().await;
+
+    assert_eq!(err_report.overall_status, SafetyStatus::CriticalFail);
+    assert!(!err_report.demo_ready);
+    assert_eq!(err_report.error_tests, 10);
+    assert_eq!(err_report.passed_tests, 0);
+    let _ = DecisionVerifier::new(Arc::new(StateFabric::new()));
+}

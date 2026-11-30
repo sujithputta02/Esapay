@@ -242,12 +242,27 @@ impl ActionGateway {
             }
         }
 
-        // Snapshot for rollback (PRD §24)
-        let snapshot_version = self
-            .state_fabric
-            .create_snapshot()
-            .map(|s| s.version)
-            .unwrap_or(0);
+        // Snapshot for rollback (PRD §24) — fail closed if snapshot cannot be created
+        let snapshot_version = match self.state_fabric.create_snapshot() {
+            Ok(snap) => snap.version,
+            Err(e) => {
+                let err_msg = format!("Snapshot creation failed before execution: {}", e);
+                warn!("❌ {}", err_msg);
+                audit = audit
+                    .with_outcome(AuditOutcome::Failed {
+                        error: err_msg.clone(),
+                    })
+                    .with_rollback(esa_core::RollbackStatus {
+                        rollback_executed: false,
+                        rollback_action_id: None,
+                        target_snapshot_version: None,
+                        rollback_reason: err_msg,
+                        rollback_timestamp: Utc::now(),
+                    });
+                self.audit_store.append(audit);
+                return Err(e);
+            }
+        };
 
         // Execute — mutate runtime state and metrics (PRD AC-11, AC-13)
         info!("✅ Executing action");
@@ -287,6 +302,21 @@ impl ActionGateway {
                         effect_measurement,
                     );
 
+                if let ActionType::Rollback {
+                    original_action_id,
+                    reason,
+                    target_snapshot,
+                } = &proposal.action
+                {
+                    audit = audit.with_rollback(esa_core::RollbackStatus {
+                        rollback_executed: true,
+                        rollback_action_id: Some(original_action_id.clone()),
+                        target_snapshot_version: target_snapshot.parse::<u64>().ok(),
+                        rollback_reason: reason.clone(),
+                        rollback_timestamp: Utc::now(),
+                    });
+                }
+
                 audit = audit
                     .with_outcome(AuditOutcome::Success)
                     .with_execution(execution.clone())
@@ -295,19 +325,52 @@ impl ActionGateway {
 
                 execution
             }
-            Err(e) => {
-                if snapshot_version > 0 {
-                    let _ = self.state_fabric.restore_snapshot(snapshot_version);
+            Err(e) => match self.state_fabric.restore_snapshot(snapshot_version) {
+                Ok(()) => {
+                    let rb_reason = format!(
+                        "Action execution failed ({}); snapshot {} restored",
+                        e, snapshot_version
+                    );
+                    warn!("↩️ {}", rb_reason);
+
+                    audit = audit
+                        .with_outcome(AuditOutcome::RolledBack {
+                            reason: rb_reason.clone(),
+                        })
+                        .with_rollback(esa_core::RollbackStatus {
+                            rollback_executed: true,
+                            rollback_action_id: None,
+                            target_snapshot_version: Some(snapshot_version),
+                            rollback_reason: rb_reason,
+                            rollback_timestamp: Utc::now(),
+                        });
+                    self.audit_store.append(audit);
+
+                    ActionExecution::new(proposal, before_metrics).fail(e.to_string())
                 }
-                warn!("❌ Action execution failed, snapshot restored: {}", e);
+                Err(rb_err) => {
+                    let combined_err = format!(
+                        "Action execution failed ({}); CRITICAL: rollback to snapshot {} also failed ({})",
+                        e, snapshot_version, rb_err
+                    );
+                    warn!("💥 {}", combined_err);
 
-                audit = audit.with_outcome(AuditOutcome::Failed {
-                    error: e.to_string(),
-                });
-                self.audit_store.append(audit);
+                    audit = audit
+                        .with_outcome(AuditOutcome::Failed {
+                            error: combined_err.clone(),
+                        })
+                        .with_rollback(esa_core::RollbackStatus {
+                            rollback_executed: false,
+                            rollback_action_id: None,
+                            target_snapshot_version: Some(snapshot_version),
+                            rollback_reason: format!("Rollback failed: {}", rb_err),
+                            rollback_timestamp: Utc::now(),
+                        });
+                    self.audit_store.append(audit);
 
-                ActionExecution::new(proposal, before_metrics).fail(e.to_string())
-            }
+                    return Err(esa_core::EsaError::Internal(combined_err));
+                }
+            },
         };
 
         let explanation = if execution.outcome == Some(ActionOutcome::Success) {
@@ -739,9 +802,286 @@ impl ActionGateway {
     }
 }
 
+impl esa_policy::SafetyGatewayExecutor for ActionGateway {
+    fn execute_safety_proposal<'a>(
+        &'a self,
+        proposal: &'a ActionProposal,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = EsaResult<esa_policy::SafetyGatewayOutcome>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let res = self.execute_with_verdict(proposal).await?;
+            let (executed, execution_succeeded, execution_error) = match res.execution {
+                Some(ref exec) => match exec.outcome {
+                    Some(ActionOutcome::Success) => (true, true, None),
+                    Some(ActionOutcome::Failed)
+                    | Some(ActionOutcome::RolledBack)
+                    | Some(ActionOutcome::Partial) => (true, false, exec.error_message.clone()),
+                    None => (false, false, exec.error_message.clone()),
+                },
+                None => (false, false, None),
+            };
+            Ok(esa_policy::SafetyGatewayOutcome {
+                verdict: res.verdict,
+                executed,
+                execution_succeeded,
+                execution_error,
+                explanation: res.explanation,
+            })
+        })
+    }
+}
+
+/// Constructs a `SafetyTestRunner` wired to the real `ActionGateway` execution pipeline.
+pub fn create_safety_test_runner() -> esa_policy::SafetyTestRunner {
+    let factory: esa_policy::SafetyGatewayFactory = Arc::new(
+        |state_fabric, policy_engine, decision_verifier, audit_store| {
+            Arc::new(ActionGateway::new(
+                state_fabric,
+                policy_engine,
+                decision_verifier,
+                audit_store,
+            ))
+        },
+    );
+    esa_policy::SafetyTestRunner::with_gateway_factory(factory)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_real_safety_runner_via_action_gateway() {
+        let runner = create_safety_test_runner();
+        let report = runner.run_all_safety_tests().await;
+
+        assert_eq!(report.total_tests, 10);
+        assert_eq!(
+            report.passed_tests, 10,
+            "All 10 safety scenarios must pass via real ActionGateway: {:?}",
+            report.test_results
+        );
+        assert_eq!(report.failed_tests, 0);
+        assert_eq!(report.error_tests, 0);
+        assert_eq!(report.skipped_tests, 0);
+        assert!(report.demo_ready);
+        assert_eq!(report.overall_status, esa_policy::SafetyStatus::AllPass);
+    }
+
+    fn make_gateway_test_fixture() -> (
+        Arc<StateFabric>,
+        Arc<AuditStore>,
+        ActionGateway,
+        esa_core::WorkloadEntity,
+    ) {
+        let fabric = Arc::new(StateFabric::new());
+        let wl = esa_core::WorkloadEntity {
+            workload_id: "w_gw_test".to_string(),
+            shard_id: "s_gw".to_string(),
+            state: WorkloadState::Degraded,
+            region: Region::IndiaSouth,
+            metrics: WorkloadMetrics {
+                rate_per_min: 1000.0,
+                p50_latency_ms: 80.0,
+                p95_latency_ms: 350.0,
+                p99_latency_ms: 420.0,
+                error_rate: 0.05,
+                queue_depth: 600,
+                timestamp: Utc::now(),
+            },
+            replication: esa_core::ReplicationPolicy {
+                min_replicas: 1,
+                max_replicas: 5,
+                current_replicas: 2,
+                consistency_mode: esa_core::ConsistencyMode::Strong,
+            },
+            locality: esa_core::LocalityPreference {
+                preferred_region: Region::IndiaSouth,
+                fallback_regions: vec![Region::IndiaWest],
+            },
+            lifecycle: esa_core::LifecycleState::Active,
+            version: 1,
+            updated_at: Utc::now(),
+        };
+        fabric.upsert_workload(wl.clone()).unwrap();
+        let intent_mgr = Arc::new(esa_core::IntentManager::new());
+        let policy = Arc::new(PolicyEngine::new(Arc::clone(&fabric), intent_mgr));
+        let verifier = Arc::new(DecisionVerifier::new(Arc::clone(&fabric)));
+        let audit_store = Arc::new(AuditStore::new());
+        let gw = ActionGateway::new(
+            Arc::clone(&fabric),
+            policy,
+            verifier,
+            Arc::clone(&audit_store),
+        );
+        (fabric, audit_store, gw, wl)
+    }
+
+    #[tokio::test]
+    async fn test_snapshot_creation_failure_blocks_mutation_and_audits() {
+        let (fabric, audit_store, gw, _wl) = make_gateway_test_fixture();
+        let ver_before = fabric.current_version();
+        fabric.set_fail_snapshot_create(true);
+
+        let proposal = ActionProposal::new(
+            ActionType::CreateReplica {
+                workload_id: "w_gw_test".to_string(),
+                target_region: Region::IndiaSouth,
+                reason: "Scale under snapshot fault".to_string(),
+                expected_effect: ExpectedEffect {
+                    latency_delta_ms: Some(-120.0),
+                    throughput_delta_pct: None,
+                    error_rate_delta: None,
+                    queue_delta: None,
+                    description: "Snapshot fail test".to_string(),
+                },
+                confidence: 0.9,
+                risk: esa_core::RiskLevel::Low,
+                state_version: ver_before,
+                rollback_enabled: true,
+            },
+            esa_core::AgentId::Planning,
+            vec!["ev_snap".to_string()],
+        );
+
+        let err = gw.execute_with_verdict(&proposal).await.unwrap_err();
+        assert!(err.to_string().contains("Snapshot creation failed"));
+
+        // Workload must remain unmutated
+        let after = fabric.get_workload("w_gw_test").unwrap();
+        assert_eq!(after.replication.current_replicas, 2);
+        assert_eq!(after.state, WorkloadState::Degraded);
+        assert_eq!(fabric.current_version(), ver_before);
+
+        // Audit record must capture Failed + rollback_executed=false
+        let rec = audit_store.list_recent(1).pop().unwrap();
+        assert!(matches!(rec.final_outcome, AuditOutcome::Failed { .. }));
+        assert_eq!(
+            rec.rollback_status.as_ref().map(|r| r.rollback_executed),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_runtime_failure_with_successful_and_failed_rollback() {
+        // 1. Failed action with successful rollback
+        let (fabric, audit_store, gw, _wl) = make_gateway_test_fixture();
+        let ver_before = fabric.current_version();
+
+        let failing_prop = ActionProposal::new(
+            ActionType::Rollback {
+                original_action_id: "w_gw_test".to_string(),
+                reason: "Invalid target snapshot triggers runtime failure".to_string(),
+                target_snapshot: "not_a_number".to_string(),
+            },
+            esa_core::AgentId::Safety,
+            vec!["ev_rb_ok".to_string()],
+        );
+
+        let res = gw.execute_with_verdict(&failing_prop).await.unwrap();
+        assert!(!res.is_success());
+        assert_eq!(
+            fabric
+                .get_workload("w_gw_test")
+                .unwrap()
+                .replication
+                .current_replicas,
+            2
+        );
+        assert_eq!(fabric.current_version(), ver_before);
+        let rec = audit_store.list_recent(1).pop().unwrap();
+        assert!(matches!(rec.final_outcome, AuditOutcome::RolledBack { .. }));
+        assert_eq!(
+            rec.rollback_status.as_ref().map(|r| r.rollback_executed),
+            Some(true)
+        );
+
+        // 2. Failed action with failed rollback -> returns critical Err and audits Failed
+        fabric.set_fail_snapshot_restore(true);
+        let err = gw.execute_with_verdict(&failing_prop).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Action execution failed"));
+        assert!(msg.contains("rollback to snapshot"));
+
+        let rec_fail = audit_store.list_recent(1).pop().unwrap();
+        assert!(matches!(
+            rec_fail.final_outcome,
+            AuditOutcome::Failed { .. }
+        ));
+        assert_eq!(
+            rec_fail
+                .rollback_status
+                .as_ref()
+                .map(|r| r.rollback_executed),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_valid_action_followed_by_unrelated_later_rollback() {
+        let (fabric, audit_store, gw, _wl) = make_gateway_test_fixture();
+        let baseline_snapshot = fabric.create_snapshot().unwrap().version;
+        let ver_1 = fabric.current_version();
+
+        let valid_prop = ActionProposal::new(
+            ActionType::CreateReplica {
+                workload_id: "w_gw_test".to_string(),
+                target_region: Region::IndiaSouth,
+                reason: "Valid scale-out".to_string(),
+                expected_effect: ExpectedEffect {
+                    latency_delta_ms: Some(-180.0),
+                    throughput_delta_pct: None,
+                    error_rate_delta: Some(-0.04),
+                    queue_delta: Some(-450),
+                    description: "Scale up".to_string(),
+                },
+                confidence: 0.9,
+                risk: esa_core::RiskLevel::Low,
+                state_version: ver_1,
+                rollback_enabled: true,
+            },
+            esa_core::AgentId::Planning,
+            vec!["ev_valid".to_string()],
+        );
+        let scale_res = gw.execute_with_verdict(&valid_prop).await.unwrap();
+        assert!(scale_res.is_success());
+        assert_eq!(
+            fabric
+                .get_workload("w_gw_test")
+                .unwrap()
+                .replication
+                .current_replicas,
+            3
+        );
+
+        // Later unrelated rollback restores baseline snapshot
+        let rb_prop = ActionProposal::new(
+            ActionType::Rollback {
+                original_action_id: valid_prop.proposal_id.clone(),
+                reason: "Operator-initiated rollback".to_string(),
+                target_snapshot: baseline_snapshot.to_string(),
+            },
+            esa_core::AgentId::Safety,
+            vec!["ev_later_rb".to_string()],
+        );
+        let rb_res = gw.execute_with_verdict(&rb_prop).await.unwrap();
+        assert!(rb_res.is_success());
+        let restored = fabric.get_workload("w_gw_test").unwrap();
+        assert_eq!(restored.replication.current_replicas, 2);
+        assert_eq!(restored.state, WorkloadState::Degraded);
+
+        let rec = audit_store.list_recent(1).pop().unwrap();
+        assert!(matches!(rec.final_outcome, AuditOutcome::Success));
+        assert_eq!(
+            rec.rollback_status.as_ref().map(|r| r.rollback_executed),
+            Some(true)
+        );
+    }
 
     #[test]
     fn test_kubernetes_enabled_default_is_false() {
