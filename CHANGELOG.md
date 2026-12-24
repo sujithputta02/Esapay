@@ -2,7 +2,7 @@
 
 Meaningful milestones only — no fabricated history.
 
-## [Unreleased] — Draft Next Release (v1.1.0, unpublished)
+## v1.0.6 — Fail-Closed CLI, Benchmark Integrity & Open-Source Readiness (2026)
 
 - **Durable Benchmark & Safety Persistence (PR #33)**: Replaced volatile in-memory benchmark/ablation storage with PostgreSQL persistence (`PostgresBenchmarkStore`), added computed ablation rollouts in `esa-api` and `arc_reasoner/esa_rbench`, enforced nested hidden-seed redaction, and wired `BenchmarksView.tsx` to live API data.
 - **Real SafetyTestRunner Verification (PR #31)**: Replaced the mock safety runner with real `PolicyEngine`, `DecisionVerifier`, and `ActionGateway` execution, fail-closed snapshot/rollback handling, and demo-readiness checks.
