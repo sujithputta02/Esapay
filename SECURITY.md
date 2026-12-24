@@ -33,6 +33,31 @@
 - Compose services expose Postgres, Redis, NATS on localhost — suitable for development only.
 - Do not expose Ollama or API without authentication in untrusted networks.
 
-## Reporting
+## Supported Versions
 
-For issues or vulnerability disclosures, open an issue in the repository with reproduction steps.
+Only the latest `v1.0.x` release line (`main`) receives security fixes:
+
+| Version | Supported | Notes |
+|---|---|---|
+| `v1.0.x` (latest: `v1.0.5`) / `main` | Yes | Active security fixes |
+| `< v1.0.0` | No | Unsupported pre-release milestones |
+
+## Reporting a Vulnerability
+
+**Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests.**
+
+Report vulnerabilities privately using GitHub Security Advisories:
+
+- **Private Advisory (Preferred):** [Open a private security advisory](https://github.com/sujithputta02/Esapay/security/advisories/new) on `sujithputta02/Esapay`.
+
+When submitting a report, please include:
+- A clear description of the vulnerability and affected crate/component.
+- Reproduction steps, proof-of-concept request/payload, or failing test.
+- Potential impact (e.g., policy bypass, credential leak, state corruption, cross-tenant access).
+- Any suggested remediation or patch if available.
+
+### What to Expect
+
+- **Acknowledgment:** Within 72 hours of submission.
+- **Triage & Updates:** Status updates on severity assessment and remediation progress.
+- **Coordinated Disclosure:** Please allow time for a fix and release before public disclosure. Credit will be given to reporters upon request.

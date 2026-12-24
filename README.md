@@ -16,7 +16,9 @@
 [![PyPI version](https://img.shields.io/badge/PyPI%20esapay-v1.0.5-1F51FF.svg?logo=pypi&logoColor=white)](https://pypi.org/project/esapay/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-[5-Min Demo Video](https://youtu.be/77qjP2yK7Og) · [Documentation](docs/README.md) · [Architecture](docs/architecture.md) · [Benchmarks](benchmarkreport.md) · [Contributing](CONTRIBUTING.md) · [License](LICENSE)
+[5-Min Demo Video](https://youtu.be/77qjP2yK7Og) · [Documentation](docs/README.md) · [Architecture](docs/architecture.md) · [Benchmarks](benchmarkreport.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](LICENSE)
+
+> **Status:** Experimental research & infrastructure prototype · **Simulated workloads & sandbox mode only** — not a production payment processor, not PCI-DSS certified, and not authorized for real-money settlement.
 
 ---
 
@@ -399,5 +401,5 @@ Contributions, issues, and feature requests are welcome!
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).  
+This project is licensed under the [MIT License](LICENSE) (`SPDX-License-Identifier: MIT`).  
 Copyright (c) 2026 ESA Team.

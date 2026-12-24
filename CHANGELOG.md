@@ -2,6 +2,14 @@
 
 Meaningful milestones only — no fabricated history.
 
+## [Unreleased] — Draft Next Release (v1.1.0, unpublished)
+
+- **Durable Benchmark & Safety Persistence (PR #33)**: Replaced volatile in-memory benchmark/ablation storage with PostgreSQL persistence (`PostgresBenchmarkStore`), added computed ablation rollouts in `esa-api` and `arc_reasoner/esa_rbench`, enforced nested hidden-seed redaction, and wired `BenchmarksView.tsx` to live API data.
+- **Real SafetyTestRunner Verification (PR #31)**: Replaced the mock safety runner with real `PolicyEngine`, `DecisionVerifier`, and `ActionGateway` execution, fail-closed snapshot/rollback handling, and demo-readiness checks.
+- **PostgreSQL Schema Migration Safety (PR #28)**: Enforced full schema invariant checks (composite primary keys, partial unique indexes, and advisory-locked DDL) in webhook and memory store `init_schema` fast-paths.
+- **SDK Contracts & Sandbox Isolation (PR #30)**: Aligned TypeScript/Python SDK contracts, enforced sandbox isolation, and upgraded `sqlx` to `0.8` for current Rust toolchains.
+- **Open-Source Readiness**: Updated `SECURITY.md` with private advisory reporting and supported versions, added `ROADMAP.md`, expanded `.github/ISSUE_TEMPLATE/` and PR checklist, and updated `README.md` and `CONTRIBUTING.md`.
+
 ## v1.0.5 — Titanium Auth Experience, Multi-Key Expiration & Idempotent CI/CD (2026)
 
 - **Titanium Security & Auth Redesign**: Enterprise-grade full-screen split authentication UI with real-time password strength entropy calculation, confirmation checks, and secure session termination.

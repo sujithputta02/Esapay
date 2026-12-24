@@ -16,13 +16,15 @@
 - [ ] Performance improvement / Benchmark enhancement
 - [ ] CI/CD or build tooling change
 
-## Testing Checklist
-- [ ] Built workspace successfully (`cargo build --workspace`)
-- [ ] Passed all unit and integration tests (`cargo test --workspace`)
-- [ ] Formatted code (`cargo fmt --check`)
-- [ ] Clippy checks pass without warnings (`cargo clippy -- -D warnings`)
-- [ ] Tested frontend builds if applicable (`bun run build` / `bun test`)
-- [ ] Verified documentation or [docs/claims.md](docs/claims.md) accuracy
+## Testing & Benchmark Checklist
+- [ ] Formatted Rust workspace (`cargo fmt --all -- --check`)
+- [ ] Clippy passes with zero warnings (`cargo clippy --workspace --all-targets -- -D warnings`)
+- [ ] Rust workspace tests pass (`cargo test --workspace`)
+- [ ] Frontend checks pass if applicable (`cd frontend && bun test && bun run build && bun run lint`)
+- [ ] Python ESA-RBench tests pass if applicable (`python3 -m pytest arc_reasoner/tests/ -q`)
+- [ ] Benchmark / scenario changes reproduce cleanly and do not fabricate or hardcode results
+- [ ] Documentation and [docs/claims.md](docs/claims.md) reflect only verified, measured behavior
+- [ ] No secrets, live credentials, or real-money payment side effects included
 
 ## Screenshots / Verification (if applicable)
 <!-- Add terminal logs, test results, or UI screenshots here -->
