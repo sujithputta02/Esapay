@@ -1,59 +1,26 @@
-services:
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: esa
-      POSTGRES_PASSWORD: esa_dev_password
-      POSTGRES_DB: esa_db
-    ports:
-      - "5432:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U esa"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
+# Tier 1 Minimal Dev Stack: API + Command Center Dashboard with simulated rails
+# No Ollama, Postgres, Redis, NATS, or Kubernetes required.
+# Usage: docker compose -f docker-compose.minimal.yml up --build
+# URLs:  Dashboard & API -> http://localhost:8080  |  Health -> http://localhost:8080/health
 
-  redis:
-    image: redis:7-alpine
+services:
+  esa-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: esa-api-minimal
     ports:
-      - "6379:6379"
+      - "8080:8080"
+    environment:
+      ESA_ENABLE_SIMULATED_CHECKOUT: "true"
+      ESA_PAYMENT_MODE: sandbox
+      RAZORPAY_MODE: test
+      KUBERNETES_ENABLED: "false"
+      PORT: "8080"
+      RUST_LOG: info
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 10s
       timeout: 3s
       retries: 5
-
-  nats:
-    image: nats:2-alpine
-    ports:
-      - "4222:4222"
-      - "8222:8222"
-    command: "--http_port 8222"
-
-  ollama:
-    image: ollama/ollama:latest
-    container_name: esa-ollama
-    restart: always
-    ports:
-      - "11434:11434"
-    volumes:
-      - ollama_data:/root/.ollama
-      - ./scripts/ollama-entrypoint.sh:/entrypoint.sh:ro
-    entrypoint: ["/bin/sh", "/entrypoint.sh"]
-    environment:
-      - OLLAMA_HOST=0.0.0.0:11434
-      - OLLAMA_KEEP_ALIVE=-1
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5:0.5b}
-      - OLLAMA_MODELS=${OLLAMA_MODELS:-qwen2.5:0.5b llama3.2:1b}
-    healthcheck:
-      test: ["CMD-SHELL", "/bin/ollama list > /dev/null 2>&1 || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 6
-      start_period: 20s
-
-volumes:
-  postgres_data:
-  ollama_data:
+      start_period: 10s

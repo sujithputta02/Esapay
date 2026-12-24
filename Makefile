@@ -1,4 +1,12 @@
-.PHONY: demo benchmark benchmark-smoke benchmark-quick adversarial test audit-verify rbench rbench-locked rbench-smoke rbench-ablations
+.PHONY: dev dev-up demo benchmark benchmark-smoke benchmark-quick adversarial test audit-verify rbench rbench-locked rbench-smoke rbench-ablations
+
+# Tier 1 local dev (API + Dashboard with simulated rails; no Postgres/Ollama/k8s required)
+dev:
+	cd frontend && bun install && bun run build
+	ESA_ENABLE_SIMULATED_CHECKOUT=true ESA_PAYMENT_MODE=sandbox KUBERNETES_ENABLED=false cargo run --bin esa-api
+
+dev-up:
+	docker compose -f docker-compose.minimal.yml up --build
 
 demo:
 	./scripts/demo.sh
