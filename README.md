@@ -45,6 +45,13 @@ flowchart LR
 
 ---
 
+## Contribute in 15 minutes
+
+- **Tier 0 (2 min, zero clone):** `npx -y esapay-cli@1.0.6 health && npx -y esapay-cli@1.0.6 gateways`
+- **Tier 1 (15 min, simulated rails, no Ollama/Postgres/k8s):** `docker compose -f docker-compose.minimal.yml up --build` or `make dev` → opens API & Dashboard at `http://localhost:8080`
+- **Tier 2 (Full stack):** See [CONTRIBUTING.md](CONTRIBUTING.md) for Rust, Frontend, Python, and PostgreSQL test commands or open in GitHub Codespaces (`.devcontainer/devcontainer.json`).
+- **Pick a starter task:** Browse [open good first issues](https://github.com/sujithputta02/Esapay/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) (`good first issue`).
+
 ## Help make Esapay better
 
 Esapay is an open-source experiment in safer payment-infrastructure resilience. I’m looking for developers to **try it, review the design, report edge cases, improve the docs, and send pull requests**. You do not need to understand the whole codebase to start.
