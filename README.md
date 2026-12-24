@@ -7,7 +7,7 @@
 
 # ESA — Autonomous Payment Infrastructure Resilience
 
-> **An autonomous incident remediation engine for payment gateways: neuro-symbolic and LLM agents diagnose multi-signal failures and propose joint recovery actions, while a deterministic Rust safety gate ensures zero unverified mutations.**
+> **An autonomous incident remediation engine for payment gateways: a discretized telemetry-grid reasoner and LLM agents diagnose multi-signal failures and propose joint recovery actions, while a deterministic Rust safety gate ensures zero unverified mutations.**
 
 [![CI](https://github.com/sujithputta02/Esapay/actions/workflows/ci.yml/badge.svg)](https://github.com/sujithputta02/Esapay/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/sujithputta02/Esapay?color=1F51FF&label=Release)](https://github.com/sujithputta02/Esapay/releases/latest)
@@ -19,6 +19,29 @@
 [5-Min Demo Video](https://youtu.be/77qjP2yK7Og) · [Documentation](docs/README.md) · [Architecture](docs/architecture.md) · [Benchmarks](benchmarkreport.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](LICENSE)
 
 > **Status:** Experimental research & infrastructure prototype · **Simulated workloads & sandbox mode only** — not a production payment processor, not PCI-DSS certified, and not authorized for real-money settlement.
+
+### Results in 30 seconds
+
+Across 155 simulated multi-seed trials (`StateFabric` + local Kind workloads; see [benchmarkreport.md](benchmarkreport.md)):
+
+| Metric | Adaptive Scaler (B1) | **ESA Autonomous Engine (B2)** | Notes |
+|---|---|---|---|
+| **Time Above SLA (P95 > 250ms)** | 14.8 s | **4.1 s** | 72.3% shorter checkout degradation window |
+| **P95 Tail Latency** | 257 ms | **156 ms** | 39.2% lower tail latency during surges |
+| **Unsafe / Unverified Actions** | 450 / 650 | **0 / 650** | Deterministic PolicyEngine + ActionGateway gate |
+| **Total Time to Recovery** | **22.2 s** | 24.3 s | Slower than B1 due to deliberation & post-mutation stabilization cooldown |
+
+```mermaid
+flowchart LR
+    T[Telemetry Stream] --> SF[StateFabric + OCC Tokens]
+    SF --> AG[4-Agent Loop: Monitor · Diagnosis · Plan · Safety]
+    AG --> IR[Typed ActionProposal]
+    IR --> PE[PolicyEngine + DecisionVerifier]
+    PE -->|Approved| GW[ActionGateway: Sole Mutation Path]
+    PE -->|Blocked / Stale| RJ[Reject & Rollback]
+    GW --> WM[Workload Mutation + Snapshot]
+    WM --> AU[Effect Verification & SHA-256 Audit]
+```
 
 ---
 
@@ -54,13 +77,13 @@ During flash sales, festival spikes, and payday surges, payment gateways face su
 
 Traditional autoscalers (HPA / PID) react too late (3–5 minute scrape lag) and only know how to add pod replicas. When an upstream bank rail fails, adding pods simply fires **more concurrent requests into a dying bank rail**, triggering a catastrophic thundering-herd collapse. 
 
-ESA replaces blind scaling with **governed autonomous remediation**: real-time streaming telemetry and neuro-symbolic reasoning diagnose the true root cause across heterogeneous signals, while a deterministic Rust safety gate ensures AI agents never have direct shell, `kubectl`, or unverified mutation access.
+ESA replaces blind scaling with **governed autonomous remediation**: real-time streaming telemetry and a 3-tier diagnostic pipeline (discretized grid-rule reasoner, local LLM, and deterministic Rust fallback) diagnose the true root cause across heterogeneous signals, while a deterministic Rust safety gate ensures AI agents never have direct shell, `kubectl`, or unverified mutation access.
 
 ---
 
 ## Features
 
-- ⚡ **Sub-2ms Reflex Reasoner:** Tier-1 ARC fluid reasoner induces minimal DSL remediation programs in <1ms to prevent queue buildup before checkouts fail.
+- ⚡ **Sub-2ms Tier-1 Grid Reasoner:** `arc_reasoner/esa_service.py` discretizes error rate, latency, and queue depth into a 0–3 severity grid for sub-millisecond deterministic root-cause classification before checkouts fail.
 - 🧠 **Contextual Multi-Signal Diagnosis:** Collaborative 4-agent loop (Monitor, Diagnosis, Planning, Safety) disambiguates pod CPU pressure from upstream bank outages.
 - 🛡️ **Hard Deterministic Safety Gate:** Strict separation of powers — agents propose, but the Action Gateway enforces Optimistic Concurrency Control (OCC) and policy invariants.
 - 🔄 **Multi-Gateway Autonomous Failover:** Real-time dynamic traffic shifting across payment corridors (Razorpay, PhonePe, Paytm, Cashfree) to preserve checkout completion.
@@ -237,7 +260,7 @@ No agent has access to raw bash shells, `kubectl`, or network sockets. The Actio
 | Agent | Responsibility | Execution Authority |
 |---|---|---|
 | **Monitor** | Continuous metric anomaly detection (P95 latency, queue backlog, error codes) | None (Read-only) |
-| **Diagnosis** | Root-cause hypothesis via hybrid neuro-symbolic + local LLM reasoning | None (Advisory) |
+| **Diagnosis** | Root-cause hypothesis via Tier-1 discretized grid-rule reasoner, Tier-2 local Ollama LLM, and Tier-3 Rust rule fallback | None (Advisory) |
 | **Planning** | Joint remediation synthesis (`CREATE_REPLICA`, `SHIFT_ROUTE`, `ROLLBACK`) | None (Proposals only) |
 | **Safety** | Risk grading and invariant pre-verification | None (Advisory) |
 
@@ -249,7 +272,7 @@ To respect sub-second payment SLAs while benefiting from generative AI deliberat
 Incoming Telemetry Stream (250ms)
        │
        ├──► [Synchronous Critical Path (<2ms SLA)]
-       │      Tier 1: ARC Fluid Reasoner (<1ms spatial induction)
+       │      Tier 1: Discretized Telemetry-Grid Reasoner (<1ms rule classification)
        │      Tier 3: Pure Rust Deterministic Rules (<0.1ms fallback)
        │      └──► Immediate Action Gateway Execution
        │
@@ -293,7 +316,7 @@ ESA_paymentgateway/
 │   ├── esa-cashfree/        # Cashfree adapter (Order sessions, HMAC+timestamp, Refunds)
 │   ├── esa-payu/            # PayU adapter (Hosted checkout, SHA-512 hash, PostService verify)
 │   └── esa-cli/             # Native Rust CLI binary
-├── arc_reasoner/            # Python neuro-symbolic fluid reasoner (<1ms)
+├── arc_reasoner/            # Python discretized grid-rule reasoner & ESA-RBench suite
 ├── packages/esa-cli/        # Published NPM universal CLI (esapay-cli)
 ├── sdk/
 │   ├── typescript/          # Official TypeScript / Bun SDK (esapay)
@@ -381,8 +404,9 @@ To ensure absolute transparency and technical credibility:
 
 | Guide | Description |
 |---|---|
+| [Architecture Walkthrough](docs/walkthrough.md) | Problem, design, benchmark tradeoffs, limitations, and 6 deep-dive Q&As |
 | [System Architecture](docs/architecture.md) | In-depth walkthrough of the state fabric, gateway, and safety gates |
-| [Dual-Cadence Reasoner](docs/AGI_REASONER_ARCHITECTURE_AND_CONSTRUCTION.md) | Neuro-symbolic ARC-AGI-3 priors and <1ms latency bounds |
+| [Reasoner Architecture](docs/reasoner-architecture.md) | Discretized telemetry-grid reasoner, dual-cadence design, and latency bounds |
 | [ESA-RBench Specification](docs/ESA_RBENCH_SPECIFICATION.md) | 8-stage frontier evaluation ladder across hidden seeds |
 | [Execution Lifecycle](docs/execution-flow.md) | Detailed trace of an incident from anomaly to post-verification |
 | [API Reference](docs/api.md) | REST and WebSocket endpoints for gateway and telemetry |
