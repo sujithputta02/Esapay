@@ -9,6 +9,7 @@ Meaningful milestones only — no fabricated history.
 - **PostgreSQL Schema Migration Safety (PR #28)**: Enforced full schema invariant checks (composite primary keys, partial unique indexes, and advisory-locked DDL) in webhook and memory store `init_schema` fast-paths.
 - **SDK Contracts & Sandbox Isolation (PR #30)**: Aligned TypeScript/Python SDK contracts, enforced sandbox isolation, and upgraded `sqlx` to `0.8` for current Rust toolchains.
 - **Open-Source Readiness**: Updated `SECURITY.md` with private advisory reporting and supported versions, added `ROADMAP.md`, expanded `.github/ISSUE_TEMPLATE/` and PR checklist, and updated `README.md` and `CONTRIBUTING.md`.
+- **CLI Honesty & Fail-Closed Audit (`esapay-cli@1.0.6`)**: Removed hardcoded `1420` block count and static Merkle root fallbacks from `audit verify`, made `audit` and `health` fail closed when the control plane is unreachable, and explicitly labeled offline `gateways`/`checkout` outputs as `OFFLINE / SIMULATED SAMPLE`.
 
 ## v1.0.5 — Titanium Auth Experience, Multi-Key Expiration & Idempotent CI/CD (2026)
 

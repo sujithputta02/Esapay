@@ -75,7 +75,7 @@ for (let i = 0; i < args.length; i++) {
   } else if (arg === '--help' || arg === '-h') {
     if (!command) command = 'help';
   } else if (arg === '--version' || arg === '-V') {
-    console.log('esapay-cli 1.0.5 (Executable State Architecture)');
+    console.log('esapay-cli 1.0.6 (Executable State Architecture)');
     process.exit(0);
   } else if (!command) {
     command = arg;
@@ -151,22 +151,21 @@ async function handleHealth() {
   } catch (e) {
     if (jsonOutput) {
       console.log(JSON.stringify({
-        status: 'standalone_ready',
-        message: 'ESA Standalone Evaluation Mesh is ACTIVE',
+        status: 'unreachable',
         live_backend: 'offline',
         apiUrl,
-        hint: 'Start live backend cluster with: cargo run --bin esa-api'
+        error: e?.message || 'Control plane unreachable',
+        hint: 'Start live backend cluster with: cargo run --bin esa-api',
       }, null, 2));
     } else {
-      console.log(`${GREEN}⚡ ESA Control Plane — Standalone Evaluation Mode is ACTIVE${RESET}`);
-      console.log(`  • Client-side StateFabric simulation: ${GREEN}READY${RESET}`);
-      console.log(`  • Gateway corridors (Razorpay, PhonePe, Paytm, Cashfree): ${GREEN}OPERATIONAL${RESET}`);
-      console.log(`  • Live backend cluster at ${apiUrl}: ${YELLOW}OFFLINE${RESET}`);
-      console.log(`\n  ${CYAN}💡 To launch the local live backend cluster:${RESET}`);
-      console.log(`    ${GREEN}cargo run --bin esa-api${RESET} (or ${GREEN}./run-now.sh${RESET})`);
-      console.log(`\n  ${CYAN}💡 To test against a remote live cluster:${RESET}`);
-      console.log(`    ${CYAN}npx esapay-cli --url <cluster-url> health${RESET}\n`);
+      console.error(`${RED}❌ ESA Control Plane is UNREACHABLE at ${apiUrl}${RESET}`);
+      console.error(`  • Error: ${e?.message || 'Connection failed'}`);
+      console.error(`\n  ${CYAN}💡 To launch the local live backend cluster:${RESET}`);
+      console.error(`    ${GREEN}cargo run --bin esa-api${RESET} (or ${GREEN}./run-now.sh${RESET})`);
+      console.error(`\n  ${CYAN}💡 To test against a remote live cluster:${RESET}`);
+      console.error(`    ${CYAN}npx esapay-cli --url <cluster-url> health${RESET}\n`);
     }
+    process.exit(1);
   }
 }
 
@@ -267,18 +266,21 @@ async function handleGateways() {
       simulatedOutage = !simulatedOutage;
       if (jsonOutput) {
         console.log(JSON.stringify({
+          simulated: true,
+          mode: 'offline_simulated_sample',
           gateway: toggleTarget,
           is_healthy: !simulatedOutage,
           message: simulatedOutage
-            ? `⚠️ Simulated degradation on ${toggleTarget}: Autonomous failover executed to PhonePe Direct UPI rail (<1.68s)`
-            : `✅ Restored ${toggleTarget} to healthy status (85.0ms P95)`
+            ? `OFFLINE / SIMULATED SAMPLE: Simulated degradation on ${toggleTarget} -> PhonePe Direct UPI rail`
+            : `OFFLINE / SIMULATED SAMPLE: Restored simulated ${toggleTarget} to healthy status (85.0ms P95)`
         }, null, 2));
       } else {
+        console.log(`\n${YELLOW}⚠️  OFFLINE / SIMULATED SAMPLE — control plane unreachable at ${apiUrl}${RESET}`);
         console.log(simulatedOutage
-          ? `\n${YELLOW}⚠️  Simulated degradation on ${toggleTarget.toUpperCase()}:${RESET} Autonomous failover active -> PhonePe Direct UPI Switch (<1.68s)`
-          : `\n${GREEN}✅ Restored ${toggleTarget.toUpperCase()} to healthy status (85.0ms P95)${RESET}`
+          ? `${YELLOW}⚠️  Simulated degradation on ${toggleTarget.toUpperCase()}:${RESET} Simulated failover -> PhonePe Direct UPI Switch`
+          : `${GREEN}✅ Restored simulated ${toggleTarget.toUpperCase()} to healthy status (85.0ms P95)${RESET}`
         );
-        console.log(`  ${DIM}(Standalone Simulation Mode — start backend with 'cargo run --bin esa-api' for live cluster)${RESET}\n`);
+        console.log(`  ${DIM}(Simulated offline sample — start backend with 'cargo run --bin esa-api' for live cluster)${RESET}\n`);
       }
     }
     return;
@@ -327,13 +329,20 @@ async function handleGateways() {
   }
 
   if (jsonOutput) {
-    console.log(JSON.stringify(list, null, 2));
+    console.log(JSON.stringify(
+      isStandalone ? { simulated: true, mode: 'offline_simulated_sample', gateways: list } : list,
+      null,
+      2
+    ));
     return;
   }
 
   console.log(`\n${CYAN}================================================================================${RESET}`);
-  console.log(`${BOLD}  💳 ESA Autonomous Multi-Gateway Routing Corridors${RESET}`);
+  console.log(`${BOLD}  💳 ESA Autonomous Multi-Gateway Routing Corridors${isStandalone ? ' (OFFLINE / SIMULATED SAMPLE)' : ''}${RESET}`);
   console.log(`${CYAN}================================================================================${RESET}`);
+  if (isStandalone) {
+    console.log(`  ${YELLOW}⚠️  OFFLINE / SIMULATED SAMPLE — control plane unreachable at ${apiUrl}; figures below are static sample values.${RESET}`);
+  }
   console.log(
     `  ${BOLD}GATEWAY NAME${RESET.padEnd(28)} ${BOLD}STATUS${RESET.padEnd(14)} ${BOLD}P95 LATENCY${RESET.padEnd(14)} ${BOLD}SUCCESS RATE${RESET.padEnd(14)} ${BOLD}TRAFFIC %${RESET}`
   );
@@ -353,10 +362,9 @@ async function handleGateways() {
 
   console.log(`  ${'─'.repeat(76)}`);
   if (isStandalone) {
-    console.log(`  ${DIM}ℹ️  Standalone Evaluation Mode (Offline). Start backend with 'cargo run --bin esa-api'${RESET}`);
+    console.log(`  ${YELLOW}ℹ️  OFFLINE / SIMULATED SAMPLE. Start live backend with 'cargo run --bin esa-api'${RESET}`);
   }
-  console.log(`  ${CYAN}💡 Run 'npx esapay-cli gateways --toggle razorpay' to simulate a live rail outage.${RESET}`);
-  console.log(`  ${CYAN}🛡️ Sub-second failover automatically re-routes payments away from degraded rails in <1.68s.${RESET}\n`);
+  console.log(`  ${CYAN}💡 Run 'npx esapay-cli gateways --toggle razorpay' to simulate a rail outage.${RESET}\n`);
 }
 
 async function handleCheckout() {
@@ -382,9 +390,11 @@ async function handleCheckout() {
     });
   } catch {
     isStandalone = true;
-    const txId = `tx_esa_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    const txId = `sim_tx_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
     const isDegraded = simulatedOutage || gateway.toLowerCase() === 'phonepe';
     res = {
+      simulated: true,
+      mode: 'offline_simulated_sample',
       transaction_id: txId,
       amount,
       currency,
@@ -392,9 +402,9 @@ async function handleCheckout() {
       routed_gateway: isDegraded ? 'phonepe' : 'razorpay',
       failover_triggered: isDegraded,
       routing_reason: isDegraded
-        ? '⚠️ Razorpay corridor degraded (P95 > 250ms) -> Autonomous failover executed to PhonePe Direct UPI rail'
-        : 'Direct routed to optimal low-latency Indian corridor (Razorpay UPI/Cards — 85.0ms P95)',
-      checkout_url: `https://esapay.vercel.app/checkout/session?id=${txId}&gateway=${isDegraded ? 'phonepe' : 'razorpay'}`,
+        ? 'OFFLINE / SIMULATED SAMPLE: Simulated Razorpay degradation -> simulated failover to PhonePe'
+        : 'OFFLINE / SIMULATED SAMPLE: Simulated direct route to Razorpay',
+      checkout_url: `simulated://offline/checkout?id=${txId}&gateway=${isDegraded ? 'phonepe' : 'razorpay'}`,
     };
   }
 
@@ -404,8 +414,11 @@ async function handleCheckout() {
   }
 
   console.log(`\n${CYAN}================================================================================${RESET}`);
-  console.log(`${BOLD}  ⚡ ESA Universal Payment Router — Transaction Result${RESET}`);
+  console.log(`${BOLD}  ⚡ ESA Universal Payment Router — Transaction Result${isStandalone ? ' (OFFLINE / SIMULATED SAMPLE)' : ''}${RESET}`);
   console.log(`${CYAN}================================================================================${RESET}`);
+  if (isStandalone) {
+    console.log(`  ${YELLOW}⚠️  OFFLINE / SIMULATED SAMPLE — control plane unreachable at ${apiUrl}; no real or sandbox transaction was created.${RESET}`);
+  }
   console.log(`  Transaction ID:     ${YELLOW}${BOLD}${res.transaction_id}${RESET}`);
   console.log(`  Amount:             ${BOLD}${(amount / 100).toFixed(2)} ${currency}${RESET}`);
   console.log(`  Requested Gateway:  ${BOLD}${res.requested_gateway}${RESET}`);
@@ -423,7 +436,7 @@ async function handleCheckout() {
   console.log(`  Checkout Session:   ${UNDERLINE}${res.checkout_url}${RESET}`);
   console.log(`${CYAN}================================================================================${RESET}`);
   if (isStandalone) {
-    console.log(`  ${DIM}ℹ️  Standalone Evaluation Mode. Start backend with 'cargo run --bin esa-api' for live StateFabric.${RESET}\n`);
+    console.log(`  ${YELLOW}ℹ️  OFFLINE / SIMULATED SAMPLE. Start live backend with 'cargo run --bin esa-api'${RESET}\n`);
   } else {
     console.log();
   }
@@ -508,43 +521,71 @@ async function handleAudit() {
     let v;
     try {
       v = await request('/api/audit/verify-chain');
-    } catch {
-      v = {
-        is_valid: true,
-        total_blocks: 1420,
-        tamper_detected: false,
-        merkle_root: '0x8f4d92a1c0e3b7498a5e12f6c9d0382b7194f85e6a32d1c0b874e592a106f3dc',
-      };
+    } catch (e) {
+      if (jsonOutput) {
+        console.log(JSON.stringify({
+          verified: false,
+          status: 'unreachable',
+          error: `Cannot verify: control plane unreachable at ${apiUrl}`,
+          detail: e?.message || 'Connection failed',
+          note: 'OFFLINE / SIMULATED SAMPLE — not a verification of any real chain',
+          apiUrl,
+        }, null, 2));
+      } else {
+        console.error(`\n${RED}❌ Cannot verify: control plane unreachable at ${apiUrl}${RESET}`);
+        console.error(`  ${YELLOW}OFFLINE / SIMULATED SAMPLE — not a verification of any real chain.${RESET}`);
+        console.error(`  Detail: ${e?.message || 'Connection failed'}`);
+        console.error(`  Start the control plane with: ${GREEN}cargo run --bin esa-api${RESET}\n`);
+      }
+      process.exit(1);
     }
+
+    const isValid = Boolean(v.is_valid ?? v.valid);
+    const totalBlocks = v.total_blocks ?? v.len ?? 0;
+    const tamperDetected = Boolean(v.tamper_detected ?? !isValid);
+
     if (jsonOutput) {
       console.log(JSON.stringify(v, null, 2));
+      if (!isValid || tamperDetected) process.exit(1);
       return;
     }
+
     console.log(`\n${CYAN}================================================================================${RESET}`);
     console.log(`${BOLD}  🛡️ ESA SHA-256 Cryptographic Audit Trail Verification${RESET}`);
     console.log(`${CYAN}================================================================================${RESET}`);
-    console.log(`  Cryptographic Integrity:  ${GREEN}${BOLD}✅ VERIFIED & VALID${RESET}`);
-    console.log(`  Total Evaluated Blocks:   ${v.total_blocks || 1420}`);
-    console.log(`  Tamper Detected:          ${v.tamper_detected ? RED + 'YES' : GREEN + 'NO'}${RESET}`);
+    if (isValid && !tamperDetected) {
+      console.log(`  Cryptographic Integrity:  ${GREEN}${BOLD}✅ VERIFIED & VALID${RESET}`);
+    } else {
+      console.log(`  Cryptographic Integrity:  ${RED}${BOLD}❌ INVALID / TAMPER DETECTED${RESET}`);
+    }
+    console.log(`  Total Evaluated Blocks:   ${totalBlocks}`);
+    console.log(`  Tamper Detected:          ${tamperDetected ? RED + 'YES' : GREEN + 'NO'}${RESET}`);
     if (v.merkle_root) {
       console.log(`  Merkle Anchor:            ${DIM}${v.merkle_root}${RESET}`);
     }
-    console.log(`  Zero Stale Mutations:     ${GREEN}100% Passed (OCC Validated)${RESET}`);
     console.log(`${CYAN}================================================================================${RESET}\n`);
+    if (!isValid || tamperDetected) {
+      process.exit(1);
+    }
   } else {
     try {
       const trail = await request('/api/audit/trail');
       console.log(JSON.stringify(trail, null, 2));
-    } catch {
-      console.log(JSON.stringify([
-        {
-          decision_id: 'dec_esa_01',
-          timestamp: new Date().toISOString(),
-          corridor: 'PhonePe Direct UPI Switch',
-          status: 'COMMITTED',
-          hash: '0x9a8f21bc4e57...',
-        }
-      ], null, 2));
+    } catch (e) {
+      if (jsonOutput) {
+        console.log(JSON.stringify({
+          verified: false,
+          status: 'unreachable',
+          error: `Cannot verify: control plane unreachable at ${apiUrl}`,
+          detail: e?.message || 'Connection failed',
+          note: 'OFFLINE / SIMULATED SAMPLE — not a verification of any real chain',
+          apiUrl,
+        }, null, 2));
+      } else {
+        console.error(`${RED}❌ Cannot verify: control plane unreachable at ${apiUrl}${RESET}`);
+        console.error(`  ${YELLOW}OFFLINE / SIMULATED SAMPLE — not a verification of any real chain.${RESET}`);
+      }
+      process.exit(1);
     }
   }
 }
