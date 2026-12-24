@@ -31,7 +31,7 @@ Engineering, research, specifications, and demo assets for the ESA (Executable S
 
 | Document | Description |
 |---|---|
-| [AGI_REASONER_ARCHITECTURE_AND_CONSTRUCTION.md](AGI_REASONER_ARCHITECTURE_AND_CONSTRUCTION.md) | Construction of the neuro-symbolic fluid reasoner (ARC priors, DSL, MDL) & dual-cadence latency contract |
+| [reasoner-architecture.md](reasoner-architecture.md) | Discretized telemetry-grid reasoner, dual-cadence design, and latency bounds |
 | [ESA_RBENCH_SPECIFICATION.md](ESA_RBENCH_SPECIFICATION.md) | ESA-RBench 8-stage ladder, 7 baselines + privileged reference policy, formal metrics, literature mapping |
 
 ---

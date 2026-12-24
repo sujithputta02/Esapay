@@ -87,7 +87,7 @@ sequenceDiagram
 - **Classification:** **Partially implemented** (and **Documentation only** for payment-domain program synthesis claims).
 - **Details:**
   - `arc_reasoner/engine.py` (`ARCReasoner`), `priors/`, `dsl/`, `synthesis/`, `exploration/` implement a genuine **2D integer grid ARC-task program synthesizer** (`recolor`, `crop_to_content`, `rotate_cw`, `fill_holes`, `apply_gravity`, `complete_symmetry`, bottom-up `ProgramSynthesizer` with MDL cost).
-  - **Critical Discrepancy:** `docs/AGI_REASONER_ARCHITECTURE_AND_CONSTRUCTION.md` claims `arc_reasoner/dsl/primitives.py` contains `ShiftRoute`, `ScaleWorkload`, `FilterSeverity`, and `MapColor`, and that `esa_service.py` uses MDL program synthesis for payment resilience. In reality:
+  - **Critical Discrepancy:** `docs/reasoner-architecture.md` (formerly `docs/AGI_REASONER_ARCHITECTURE_AND_CONSTRUCTION.md`) claims `arc_reasoner/dsl/primitives.py` contains `ShiftRoute`, `ScaleWorkload`, `FilterSeverity`, and `MapColor`, and that `esa_service.py` uses MDL program synthesis for payment resilience. In reality:
     - `arc_reasoner/dsl/primitives.py` contains **only visual ARC grid primitives** (zero payment/routing primitives).
     - `arc_reasoner/esa_service.py` (port `5005`) **never imports `ARCReasoner` or `ProgramSynthesizer`**. `induce_payment_diagnosis()` discretizes `[error_rate, p95_latency_ms, queue_depth]` into `0..3` integers and evaluates **4 hardcoded `if/elif` rules** (`HOT_PARTITION`, `TRAFFIC_SPIKE`, `NODE_DEGRADATION`, `CAPACITY_ISSUE`).
   - `arc_reasoner/chaos.py` implements `TelemetryChaosProxy` and `HysteresisFilter` (EMA + debounce window), used in `shadow_validator.py` (72-hour synthetic simulation), **not wired into Rust `MonitorAgent`**.
@@ -107,7 +107,7 @@ sequenceDiagram
 - **Classification:** **Implemented but insufficiently tested**
 - **Details:**
   - `DiagnosisAgent::diagnose` cascades: Tier 1 (`FluidReasonerClient`, 300ms timeout, requires `confidence >= 0.7`) -> Tier 2 (`OllamaClient`, 25s timeout × 2 attempts, 30s circuit breaker after 5 failures) -> Tier 3 (`rule_based_diagnosis`, deterministic).
-  - **Gap vs Documentation:** `docs/AGI_REASONER_ARCHITECTURE_AND_CONSTRUCTION.md` describes a "Dual-Cadence Latency Contract" where Tier 1 (`>= 0.85`) and Tier 3 execute synchronously (<2ms) while Tier 2 Ollama runs **asynchronously in the background**. The actual code in `diagnosis.rs` runs Tier 2 **synchronously on the critical path** whenever Tier 1 is offline or `< 0.7`.
+  - **Gap vs Documentation:** `docs/reasoner-architecture.md` describes a "Dual-Cadence Latency Contract" where Tier 1 (`>= 0.85`) and Tier 3 execute synchronously (<2ms) while Tier 2 Ollama runs **asynchronously in the background**. The actual code in `diagnosis.rs` runs Tier 2 **synchronously on the critical path** whenever Tier 1 is offline or `< 0.7`.
 
 ### 2.8 Existing Agent Evaluation & Benchmark Framework
 - **Location:** `crates/esa-api/src/benchmark.rs`, `benchmark_harness.rs`, `adversarial_suite.rs`, `arc_reasoner/esa_rbench/`, `crates/esa-policy/src/safety_runner.rs`, `frontend/src/pages/BenchmarksView.tsx`
