@@ -66,7 +66,7 @@ The checkout and gateway toggle routes return a code and a message instead:
 
 Each route below has an **Access** line. "Simulation enabled" means that the server runs with `ESA_ENABLE_SIMULATED_CHECKOUT=true` or `ESA_PAYMENT_MODE=sandbox`; otherwise these routes return `403`.
 
-Every `/api/...` route is also available under `/api/v1/...`.
+Routes under `/api/...` are also available under `/api/v1/...`, except the PayU callbacks and the `/api/payments/cashfree/...` and `/api/payments/payu/...` aliases.
 
 ---
 
