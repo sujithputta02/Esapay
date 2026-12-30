@@ -421,13 +421,16 @@ curl http://localhost:8080/api/audit/verify-chain \
 
 **Access:** administrator key or `telemetry:admin` scope, and simulation enabled on the server.
 
-**Purpose:** Run ablation study (3 live variants + 4 modeled offsets).
+**Purpose:** Run the ablation study. It returns seven variants:
+
+- **3 executed controller variants:** `B1_adaptive`, `ESA_no_agents` and `Full_ESA`, measured over 5 public seeds.
+- **4 component toggles that are not implemented:** `ESA_single_agent`, `ESA_no_versioning`, `ESA_no_effect_verification` and `ESA_no_rollback`. They have `status: "not_implemented"` and no metrics.
 
 ### `GET /api/benchmark/ablations`
 
 **Access:** API key with the `telemetry:admin` or `diagnostics:read` scope.
 
-**Purpose:** Return cached ablation result or run fresh.
+**Purpose:** Return the latest stored ablation result: from PostgreSQL if it is configured, otherwise from the cache of the API process. It never runs a benchmark. If there is no result, it returns `available: false` and `status: "not_available"`.
 
 ### `GET /api/benchmark/runs`
 
